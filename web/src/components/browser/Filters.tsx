@@ -1,4 +1,4 @@
-import type { Category, ListParams } from '../api/types';
+import type { Category, ListParams } from '../../api/types';
 
 export type Scope = 'folder' | 'all';
 export type SizeFilter = '' | 'lt1m' | '1m-100m' | '100m-1g' | 'gt1g';
@@ -25,11 +25,23 @@ const SIZE_RANGES: Record<Exclude<SizeFilter, ''>, [number | undefined, number |
 
 export const isFiltering = (f: FilterState) => !!(f.text.trim() || f.type || f.size || f.modified);
 
-/** Converts UI filters into API query params. Any active filter searches the subtree. */
-export function filterParams(f: FilterState, folderId: string | null): ListParams {
-  if (!isFiltering(f)) return { parentId: folderId };
+/**
+ * What "this folder" and "all" mean where the browser is used, as list
+ * params: e.g. the current folder and every space the user can access, or
+ * the current folder and the whole of a public link.
+ */
+export interface SearchScope {
+  here: ListParams;
+  all: ListParams;
+  /** Label of the "all" option, e.g. "All my spaces". */
+  allLabel: string;
+}
+
+/** Converts UI filters into API query params. Any active filter searches the subtree (or everything, for scope "all"). */
+export function filterParams(f: FilterState, scope: SearchScope): ListParams {
+  if (!isFiltering(f)) return scope.here;
   const p: ListParams = {
-    parentId: f.scope === 'all' ? null : folderId,
+    ...(f.scope === 'all' ? scope.all : scope.here),
     recursive: true,
     q: f.text.trim() || undefined,
   };
@@ -45,13 +57,13 @@ export function filterParams(f: FilterState, folderId: string | null): ListParam
   return p;
 }
 
-export function Filters({ value, onChange }: { value: FilterState; onChange: (f: FilterState) => void }) {
+export function Filters({ value, onChange, allLabel }: { value: FilterState; onChange: (f: FilterState) => void; allLabel: string }) {
   const set = <K extends keyof FilterState>(k: K, v: FilterState[K]) => onChange({ ...value, [k]: v });
   return (
     <div className="filters">
       <select aria-label="Search scope" value={value.scope} onChange={(e) => set('scope', e.target.value as Scope)}>
         <option value="folder">This folder &amp; subfolders</option>
-        <option value="all">All files</option>
+        <option value="all">{allLabel}</option>
       </select>
       <select aria-label="Type" value={value.type} onChange={(e) => set('type', e.target.value as TypeFilter)}>
         <option value="">Any type</option>

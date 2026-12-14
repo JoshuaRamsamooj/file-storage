@@ -103,7 +103,9 @@ export function UploadPanel({ manager }: { manager: UploadManager }) {
             toast(`That is not "${resumeTarget.fileName}" (${formatBytes(resumeTarget.size)})`, 'error');
             return;
           }
-          manager.add([{ file, parentId: resumeTarget.parentId, relativeDir: resumeTarget.relativeDir ?? [] }]);
+          manager.add([
+            { file, spaceId: resumeTarget.spaceId!, parentId: resumeTarget.parentId, relativeDir: resumeTarget.relativeDir ?? [] },
+          ]);
           setResumeTarget(null);
         }}
       />

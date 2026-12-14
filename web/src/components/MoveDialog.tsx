@@ -1,23 +1,31 @@
 import { useState } from 'react';
-import { FolderTree } from './FolderTree';
+import type { Place, Space } from '../api/types';
+import { SpaceTrees } from './browser/FolderTree';
 import { Modal } from './Modal';
+
+const samePlace = (a: Place, b: Place) => a.spaceId === b.spaceId && a.folderId === b.folderId;
 
 export function MoveDialog({
   count,
   movingIds,
-  currentParentId,
+  spaces,
+  current,
   onMove,
   onClose,
 }: {
   count: number;
   movingIds: string[];
-  currentParentId: string | null;
-  onMove: (targetId: string | null) => Promise<void>;
+  spaces: Space[];
+  /** Where the items are now (if they share a location). */
+  current: Place | null;
+  onMove: (target: Place) => Promise<void>;
   onClose: () => void;
 }) {
-  const [target, setTarget] = useState<string | null>(currentParentId);
+  const [target, setTarget] = useState<Place | null>(current);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const crossSpace = !!(target && current && target.spaceId !== current.spaceId);
+  const targetSpace = spaces.find((s) => s.id === target?.spaceId);
   return (
     <Modal
       title={`Move ${count} item${count === 1 ? '' : 's'}`}
@@ -27,8 +35,9 @@ export function MoveDialog({
           <button className="btn" onClick={onClose}>Cancel</button>
           <button
             className="btn btn-primary"
-            disabled={busy || target === currentParentId}
+            disabled={busy || !target || (current !== null && samePlace(target, current))}
             onClick={async () => {
+              if (!target) return;
               setBusy(true);
               try {
                 await onMove(target);
@@ -46,8 +55,15 @@ export function MoveDialog({
     >
       <p className="muted">Choose a destination folder:</p>
       <div className="move-tree">
-        <FolderTree selectedId={target} onSelect={setTarget} version={0} disabledIds={new Set(movingIds)} />
+        <SpaceTrees spaces={spaces} selected={target} onSelect={setTarget} version={0} disabledIds={new Set(movingIds)} />
       </div>
+      {crossSpace && targetSpace && (
+        <p className="muted move-note">
+          {targetSpace.kind === 'personal'
+            ? 'Only you will be able to see the moved items.'
+            : `Everyone with access to “${targetSpace.name}” will be able to see the moved items.`}
+        </p>
+      )}
       {error && <p className="form-error">{error}</p>}
     </Modal>
   );

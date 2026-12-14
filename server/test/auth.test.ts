@@ -1,6 +1,6 @@
 import request from 'supertest';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { setup, signedInAgent, type TestContext } from './helpers.js';
+import { invitedAgent, setup, type TestContext } from './helpers.js';
 
 let ctx: TestContext;
 beforeEach(async () => {
@@ -11,13 +11,19 @@ afterEach(async () => {
 });
 
 const signUp = (body: Record<string, unknown>) => ctx.anon.post('/api/auth/signup').send(body);
-const valid = { name: 'Ada Lovelace', email: 'Ada@Example.com', password: 'analytical-engine' };
+const valid = { organizationName: 'Analytical Engines Ltd', name: 'Ada Lovelace', email: 'Ada@Example.com', password: 'analytical-engine' };
+const credentials = { email: valid.email, password: valid.password };
 
 describe('sign up', () => {
-  it('creates an account, stores the name, and starts a session', async () => {
+  it('registers an organization with the new user as its admin, and starts a session', async () => {
     const agent = request.agent(ctx.app);
     const res = await agent.post('/api/auth/signup').send(valid).expect(201);
-    expect(res.body.user).toMatchObject({ name: 'Ada Lovelace', email: 'ada@example.com' });
+    expect(res.body.user).toMatchObject({
+      name: 'Ada Lovelace',
+      email: 'ada@example.com',
+      role: 'admin',
+      organization: { name: 'Analytical Engines Ltd' },
+    });
     expect(res.body.user).not.toHaveProperty('password');
     expect(res.body.user).not.toHaveProperty('passwordHash');
 
@@ -53,7 +59,9 @@ describe('sign up', () => {
     [{ ...valid, email: 'not-an-email' }, 'email'],
     [{ ...valid, password: 'short' }, 'password'],
     [{ ...valid, password: 'x'.repeat(129) }, 'password'],
-    [{ email: valid.email, password: valid.password }, 'name'],
+    [{ email: valid.email, password: valid.password, organizationName: 'X' }, 'name'],
+    [{ ...valid, organizationName: '  ' }, 'organizationName'],
+    [{ name: valid.name, email: valid.email, password: valid.password }, 'organizationName'],
   ])('validates input (%#)', async (body, field) => {
     const res = await signUp(body).expect(400);
     expect(res.body.error.code).toBe('VALIDATION_FAILED');
@@ -69,8 +77,8 @@ describe('sign in / sign out', () => {
   it('signs in with the right password (email is case-insensitive)', async () => {
     const agent = request.agent(ctx.app);
     const res = await agent.post('/api/auth/signin').send({ email: ' ADA@example.com ', password: valid.password }).expect(200);
-    expect(res.body.user.name).toBe('Ada Lovelace');
-    await agent.get('/api/nodes').expect(200);
+    expect(res.body.user).toMatchObject({ name: 'Ada Lovelace', role: 'admin', organization: { name: 'Analytical Engines Ltd' } });
+    await agent.get('/api/spaces').expect(200);
   });
 
   it('gives the same error for a wrong password and an unknown email', async () => {
@@ -92,7 +100,7 @@ describe('sign in / sign out', () => {
 
   it('sign out invalidates the session server-side', async () => {
     const agent = request.agent(ctx.app);
-    const res = await agent.post('/api/auth/signin').send(valid).expect(200);
+    const res = await agent.post('/api/auth/signin').send(credentials).expect(200);
     const cookie = res.headers['set-cookie']![0]!.split(';')[0]!;
     await agent.post('/api/auth/signout').expect(204);
     await agent.get('/api/auth/me').expect(401);
@@ -102,7 +110,7 @@ describe('sign in / sign out', () => {
 
   it('expires idle sessions', async () => {
     const agent = request.agent(ctx.app);
-    await agent.post('/api/auth/signin').send(valid).expect(200);
+    await agent.post('/api/auth/signin').send(credentials).expect(200);
     ctx.services.db.prepare('UPDATE auth_sessions SET expires_at = 0').run();
     await agent.get('/api/auth/me').expect(401);
     // The maintenance purge removes the remaining (other users') expired sessions too.
@@ -126,15 +134,16 @@ describe('access control', () => {
   it('rejects cross-origin state-changing requests', async () => {
     const res = await ctx.api.post('/api/folders').set('Origin', 'https://evil.example').send({ name: 'x' }).expect(403);
     expect(res.body.error.code).toBe('FORBIDDEN_ORIGIN');
-    await ctx.anon.post('/api/auth/signin').set('Origin', 'https://evil.example').send(valid).expect(403);
+    await ctx.anon.post('/api/auth/signin').set('Origin', 'https://evil.example').send(credentials).expect(403);
     // Same-origin browser requests pass.
     const host = '127.0.0.1:1234';
-    await ctx.api.post('/api/folders').set('Host', host).set('Origin', `http://${host}`).send({ name: 'ok' }).expect(201);
+    await ctx.api.post('/api/folders').set('Host', host).set('Origin', `http://${host}`).send({ spaceId: ctx.space, name: 'ok' }).expect(201);
   });
 
   it("keeps each user's upload sessions private", async () => {
-    const { body: session } = await ctx.api.post('/api/uploads').send({ fileName: 'mine.bin', size: 4 }).expect(201);
-    const other = await signedInAgent(ctx.app, 'mallory@example.com');
+    const { body: session } = await ctx.api.post('/api/uploads').send({ spaceId: ctx.orgSpace, fileName: 'mine.bin', size: 4 }).expect(201);
+    // A colleague who can write to the same space still cannot touch someone else's upload.
+    const other = await invitedAgent(ctx.app, ctx.api, 'mallory@example.com');
 
     await other.get(`/api/uploads/${session.id}`).expect(404);
     await other
@@ -145,12 +154,5 @@ describe('access control', () => {
     await other.post(`/api/uploads/${session.id}/complete`).send({}).expect(404);
     await other.delete(`/api/uploads/${session.id}`).expect(204); // idempotent no-op
     await ctx.api.get(`/api/uploads/${session.id}`).expect(200); // still intact for the owner
-  });
-
-  it('shares the file tree between users (team workspace)', async () => {
-    await ctx.api.post('/api/folders').send({ name: 'Shared' }).expect(201);
-    const other = await signedInAgent(ctx.app, 'bob@example.com');
-    const res = await other.get('/api/nodes').expect(200);
-    expect(res.body.items.map((n: { name: string }) => n.name)).toEqual(['Shared']);
   });
 });

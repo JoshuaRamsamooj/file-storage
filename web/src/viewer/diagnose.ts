@@ -1,6 +1,6 @@
-import type { ApiClient } from '../api/client';
+import type { ContentSource } from '../api/client';
 import { ApiError, NetworkError } from '../api/errors';
-import type { FsNode } from '../api/types';
+import type { ViewerFile } from '../api/types';
 
 /**
  * Explains why an image failed to display. `<img>` only reports "error", which
@@ -117,7 +117,7 @@ export function classifyImageHead(bytes: Uint8Array): ImageProblem {
   return { kind: 'undecodable', format, ...(dims ?? {}) };
 }
 
-export async function diagnoseImage(api: ApiClient, node: FsNode, signal?: AbortSignal): Promise<ImageProblem> {
+export async function diagnoseImage(api: ContentSource, node: ViewerFile, signal?: AbortSignal): Promise<ImageProblem> {
   try {
     const { bytes } = await api.readHead(node.id, node.size, DIAGNOSE_BYTES, signal);
     return classifyImageHead(bytes);

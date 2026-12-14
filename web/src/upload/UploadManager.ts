@@ -23,7 +23,9 @@ export interface UploadItem {
   readonly id: string;
   readonly fileName: string;
   readonly size: number;
-  /** Destination folder chosen by the user (null = root). */
+  /** Destination space. */
+  readonly spaceId: string;
+  /** Destination folder chosen by the user (null = top level of the space). */
   readonly parentId: string | null;
   /** Sub-folders to create beneath `parentId` (from folder uploads). */
   readonly relativeDir: readonly string[];
@@ -41,6 +43,7 @@ export interface UploadItem {
 
 export interface FileSource {
   file: Blob & { name: string; lastModified?: number };
+  spaceId: string;
   parentId: string | null;
   relativeDir?: string[];
 }
@@ -54,8 +57,8 @@ export interface NetworkMonitor {
 export interface UploadManagerOptions {
   transport: UploadTransport;
   resumeStore?: ResumeStore;
-  /** Resolves (creating if needed) the folder for `path` under `parentId`. Required for folder uploads. */
-  ensureFolder?: (parentId: string | null, path: string[]) => Promise<string>;
+  /** Resolves (creating if needed) the folder for `path` under `parentId` in `spaceId`. Required for folder uploads. */
+  ensureFolder?: (target: { spaceId: string; parentId: string | null }, path: string[]) => Promise<string>;
   /** Files uploaded in parallel. */
   concurrentFiles?: number;
   /** Chunks of one file uploaded in parallel. */
@@ -208,6 +211,7 @@ export class UploadManager {
     for (const src of sources) {
       const relativeDir = src.relativeDir ?? [];
       const fingerprint = [
+        src.spaceId,
         src.parentId ?? 'root',
         ...relativeDir,
         src.file.name,
@@ -229,6 +233,7 @@ export class UploadManager {
           id,
           fileName: src.file.name,
           size: src.file.size,
+          spaceId: src.spaceId,
           parentId: src.parentId,
           relativeDir,
           status: 'queued',
@@ -310,7 +315,8 @@ export class UploadManager {
     const live = new Set([...this.entries.values()].map((e) => e.fingerprint));
     return this.store
       .entries()
-      .filter(([fp]) => !live.has(fp))
+      // Records saved before spaces existed cannot be resumed reliably; they expire on their own.
+      .filter(([fp, rec]) => !live.has(fp) && !!rec.spaceId)
       .map(([fingerprint, rec]) => ({ ...rec, fingerprint }));
   }
 
@@ -371,7 +377,9 @@ export class UploadManager {
     try {
       if (e.resolvedParentId === undefined) {
         e.resolvedParentId = e.item.relativeDir.length
-          ? await this.withRetry(e, signal, () => this.ensureFolder(e.item.parentId, [...e.item.relativeDir]))
+          ? await this.withRetry(e, signal, () =>
+              this.ensureFolder({ spaceId: e.item.spaceId, parentId: e.item.parentId }, [...e.item.relativeDir]),
+            )
           : e.item.parentId;
       }
       let sessionRestarts = 0;
@@ -413,12 +421,12 @@ export class UploadManager {
     }
   }
 
-  private ensureFolder(parentId: string | null, path: string[]): Promise<string> {
+  private ensureFolder(target: { spaceId: string; parentId: string | null }, path: string[]): Promise<string> {
     if (!this.opts.ensureFolder) throw new Error('Folder uploads are not supported (no ensureFolder configured)');
-    const key = [parentId ?? 'root', ...path].join('\u0000');
+    const key = [target.spaceId, target.parentId ?? 'root', ...path].join('\u0000');
     let p = this.folderCache.get(key);
     if (!p) {
-      p = this.opts.ensureFolder(parentId, path);
+      p = this.opts.ensureFolder(target, path);
       this.folderCache.set(key, p);
       p.catch(() => this.folderCache.delete(key));
     }
@@ -445,6 +453,9 @@ export class UploadManager {
     }
     const s = await this.withRetry(e, signal, () =>
       this.transport.createSession({
+        // The server derives the space from the folder (which may have moved
+        // to another space); the space is only needed for top-level uploads.
+        spaceId: e.resolvedParentId ? undefined : e.item.spaceId,
         parentId: e.resolvedParentId ?? null,
         fileName: e.file.name,
         size: e.file.size,
@@ -457,6 +468,7 @@ export class UploadManager {
       uploadId: s.id,
       fileName: e.file.name,
       size: e.file.size,
+      spaceId: e.item.spaceId,
       parentId: e.item.parentId,
       relativeDir: [...e.item.relativeDir],
       savedAt: Date.now(),

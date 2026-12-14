@@ -5,24 +5,13 @@ import { notFound } from '../errors.js';
 import { serializeCookie } from '../lib/cookies.js';
 import { SESSION_COOKIE, requireAuth, sessionToken } from '../middleware/auth.js';
 import type { AuthService } from '../services/AuthService.js';
+import { invalidInvitation, type OrgService } from '../services/OrgService.js';
+import { acceptInvitationBody, inviteToken, signUpBody } from './schemas.js';
 
-const email = z
-  .string()
-  .trim()
-  .max(254)
-  .regex(/^[^\s@]+@[^\s@]+\.[^\s@]+$/, 'Enter a valid email address');
-// Upper bound keeps hashing cost bounded for hostile input.
-const password = z.string().min(8, 'Password must be at least 8 characters').max(128, 'Password must be at most 128 characters');
-
-const signUpBody = z.object({
-  name: z.string().trim().min(1, 'Name is required').max(100, 'Name must be at most 100 characters'),
-  email,
-  password,
-});
 // No complexity rules on sign-in: just check what was sent.
 const signInBody = z.object({ email: z.string().trim().max(254), password: z.string().max(128) });
 
-export function authRoutes(auth: AuthService, config: Config): Router {
+export function authRoutes(auth: AuthService, orgs: OrgService, config: Config): Router {
   const r = Router();
 
   const setSession = (res: Response, token: string) =>
@@ -31,6 +20,28 @@ export function authRoutes(auth: AuthService, config: Config): Router {
   r.post('/auth/signup', async (req, res) => {
     const { user, token } = await auth.signUp(signUpBody.parse(req.body));
     setSession(res, token);
+    res.status(201).json({ user });
+  });
+
+  /** Public preview of an invitation, so the sign-up page can show who is inviting whom. */
+  r.get('/auth/invitations/:token', (req, res) => {
+    const invitation = orgs.findInvitation(inviteToken.parse(req.params.token));
+    if (!invitation) throw invalidInvitation();
+    res.json({
+      invitation: {
+        organizationName: invitation.organizationName,
+        email: invitation.email,
+        role: invitation.role,
+        expiresAt: new Date(invitation.expiresAt).toISOString(),
+      },
+    });
+  });
+
+  /** Creates an account in the inviting organization and signs it in. */
+  r.post('/auth/invitations/:token/accept', async (req, res) => {
+    const token = inviteToken.parse(req.params.token);
+    const { user, token: session } = await auth.acceptInvitation(token, acceptInvitationBody.parse(req.body));
+    setSession(res, session);
     res.status(201).json({ user });
   });
 

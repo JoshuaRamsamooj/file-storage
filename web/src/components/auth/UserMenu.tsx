@@ -47,7 +47,22 @@ export function UserMenu() {
           <div className="menu-header">
             <strong>{user.name}</strong>
             <span className="muted">{user.email}</span>
+            <span className="muted">
+              {user.organization.name} · {user.role === 'admin' ? 'Admin' : 'Member'}
+            </span>
           </div>
+          {user.role === 'admin' && (
+            <button
+              role="menuitem"
+              className="menu-item"
+              onClick={() => {
+                setOpen(false);
+                window.location.hash = '#/admin';
+              }}
+            >
+              Organization settings
+            </button>
+          )}
           <button role="menuitem" className="menu-item" onClick={onSignOut}>
             Sign out
           </button>

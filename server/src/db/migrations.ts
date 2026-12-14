@@ -1,10 +1,14 @@
+import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+
+/** SQL, or a function for migrations that need to generate data (ids) while backfilling. */
+type Migration = string | ((db: DatabaseSync) => void);
 
 /**
  * Append-only list of schema migrations. Never edit a migration that has
  * shipped; add a new one instead.
  */
-const MIGRATIONS: string[] = [
+const MIGRATIONS: Migration[] = [
   /* 1: initial schema */ `
   CREATE TABLE nodes (
     id              TEXT PRIMARY KEY,
@@ -85,21 +89,253 @@ const MIGRATIONS: string[] = [
   -- Pre-existing (anonymous) uploads keep a NULL owner, are unreachable, and expire normally.
   ALTER TABLE upload_sessions ADD COLUMN user_id TEXT REFERENCES users(id) ON DELETE CASCADE;
   `,
+  /* 3: multi-tenancy (organizations, groups, spaces) */ multiTenancy,
+  /* 4: sharing with individual users and public links, with per-organization policy */ `
+  -- Policy is checked on every access, so turning an option off immediately
+  -- disables existing links/shares (and turning it back on restores them).
+  ALTER TABLE organizations ADD COLUMN allow_public_links INTEGER NOT NULL DEFAULT 1;
+  ALTER TABLE organizations ADD COLUMN allow_external_sharing INTEGER NOT NULL DEFAULT 1;
+
+  -- A grant of access to one node (and, for folders, everything below it) to
+  -- one user, who may belong to any organization.
+  CREATE TABLE node_shares (
+    id         TEXT PRIMARY KEY,
+    node_id    TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    role       TEXT NOT NULL CHECK (role IN ('viewer', 'editor')),
+    created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE (node_id, user_id)
+  );
+  CREATE INDEX node_shares_user ON node_shares (user_id);
+
+  -- Read-only links usable without signing in; at most one per node. The
+  -- token is stored as-is (unlike session tokens) so the link can be copied
+  -- again later; it is only ever shown to members of the node's space.
+  CREATE TABLE share_links (
+    id         TEXT PRIMARY KEY,
+    node_id    TEXT NOT NULL UNIQUE REFERENCES nodes(id) ON DELETE CASCADE,
+    token      TEXT NOT NULL UNIQUE,
+    created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER
+  );
+  `,
 ];
 
-export function migrate(db: DatabaseSync): void {
+/**
+ * Introduces organizations (tenants), user groups and spaces, and scopes every
+ * node to a space. Existing data is preserved: if there are users or files, a
+ * "Default organization" is created, every existing user joins it (the
+ * earliest becomes its admin), and the previously shared tree becomes the
+ * organization's shared space, so nobody loses access to anything.
+ *
+ * Isolation is enforced by the schema as well as by the services: composite
+ * foreign keys make it impossible for a node's parent to live in another
+ * space, or for a group member or personal space to belong to another org.
+ */
+function multiTenancy(db: DatabaseSync): void {
+  const now = Date.now();
+  const count = (table: string) => (db.prepare(`SELECT COUNT(*) AS c FROM ${table}`).get() as { c: number }).c;
+  const hasData = count('users') > 0 || count('nodes') > 0;
+  const defaultOrgId = hasData ? randomUUID() : null;
+  const orgSpaceId = hasData ? randomUUID() : null;
+
+  db.exec(`
+  CREATE TABLE organizations (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );`);
+  if (defaultOrgId) {
+    db.prepare('INSERT INTO organizations (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)').run(
+      defaultOrgId,
+      'Default organization',
+      now,
+      now,
+    );
+  }
+
+  // Rebuild users with a mandatory organization and role.
+  const firstUser = db.prepare('SELECT id FROM users ORDER BY created_at, id LIMIT 1').get() as { id: string } | undefined;
+  db.exec(`
+  CREATE TABLE users_new (
+    id            TEXT PRIMARY KEY,
+    org_id        TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    role          TEXT NOT NULL CHECK (role IN ('admin', 'member')),
+    email         TEXT NOT NULL,
+    name          TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL,
+    UNIQUE (id, org_id)
+  );`);
+  db.prepare(
+    `INSERT INTO users_new (id, org_id, role, email, name, password_hash, created_at, updated_at)
+     SELECT id, ?, CASE WHEN id = ? THEN 'admin' ELSE 'member' END, email, name, password_hash, created_at, updated_at FROM users`,
+  ).run(defaultOrgId, firstUser?.id ?? null);
+  db.exec(`
+  DROP TABLE users;
+  ALTER TABLE users_new RENAME TO users;
+  CREATE UNIQUE INDEX users_email ON users (email COLLATE NOCASE);
+  CREATE INDEX users_org ON users (org_id);
+
+  CREATE TABLE user_groups (
+    id         TEXT PRIMARY KEY,
+    org_id     TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    name       TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE (id, org_id)
+  );
+  CREATE UNIQUE INDEX user_groups_org_name ON user_groups (org_id, name COLLATE NOCASE);
+
+  -- org_id is repeated so the composite keys guarantee group and user share an org.
+  CREATE TABLE group_members (
+    group_id TEXT NOT NULL,
+    user_id  TEXT NOT NULL,
+    org_id   TEXT NOT NULL,
+    added_at INTEGER NOT NULL,
+    PRIMARY KEY (group_id, user_id),
+    FOREIGN KEY (group_id, org_id) REFERENCES user_groups(id, org_id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id, org_id) REFERENCES users(id, org_id) ON DELETE CASCADE
+  );
+  CREATE INDEX group_members_user ON group_members (user_id);
+
+  -- A space is an independent file tree: one per user (private), one per
+  -- organization (shared by all members) and one per group (shared by its members).
+  CREATE TABLE spaces (
+    id            TEXT PRIMARY KEY,
+    org_id        TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    kind          TEXT NOT NULL CHECK (kind IN ('personal', 'organization', 'group')),
+    owner_user_id TEXT,
+    group_id      TEXT,
+    created_at    INTEGER NOT NULL,
+    FOREIGN KEY (owner_user_id, org_id) REFERENCES users(id, org_id) ON DELETE CASCADE,
+    FOREIGN KEY (group_id, org_id) REFERENCES user_groups(id, org_id) ON DELETE CASCADE,
+    CHECK (
+      (kind = 'personal' AND owner_user_id IS NOT NULL AND group_id IS NULL) OR
+      (kind = 'group' AND group_id IS NOT NULL AND owner_user_id IS NULL) OR
+      (kind = 'organization' AND owner_user_id IS NULL AND group_id IS NULL)
+    )
+  );
+  CREATE UNIQUE INDEX spaces_personal ON spaces (owner_user_id) WHERE kind = 'personal';
+  CREATE UNIQUE INDEX spaces_group ON spaces (group_id) WHERE kind = 'group';
+  CREATE UNIQUE INDEX spaces_organization ON spaces (org_id) WHERE kind = 'organization';
+
+  -- Only a SHA-256 of the invitation token is stored. One pending invitation per email per org.
+  CREATE TABLE invitations (
+    id         TEXT PRIMARY KEY,
+    org_id     TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    email      TEXT NOT NULL,
+    role       TEXT NOT NULL CHECK (role IN ('admin', 'member')),
+    token_hash TEXT NOT NULL UNIQUE,
+    invited_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+  );
+  CREATE UNIQUE INDEX invitations_org_email ON invitations (org_id, email COLLATE NOCASE);
+  `);
+
+  if (defaultOrgId) {
+    db.prepare(`INSERT INTO spaces (id, org_id, kind, created_at) VALUES (?, ?, 'organization', ?)`).run(
+      orgSpaceId,
+      defaultOrgId,
+      now,
+    );
+    const insertPersonal = db.prepare(
+      `INSERT INTO spaces (id, org_id, kind, owner_user_id, created_at) VALUES (?, ?, 'personal', ?, ?)`,
+    );
+    for (const u of db.prepare('SELECT id FROM users').all() as { id: string }[]) {
+      insertPersonal.run(randomUUID(), defaultOrgId, u.id, now);
+    }
+  }
+
+  // Rebuild nodes with a mandatory space. The composite self-reference means
+  // a parent is always in the same space as its children.
+  db.exec(`
+  CREATE TABLE nodes_new (
+    id              TEXT PRIMARY KEY,
+    space_id        TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+    parent_id       TEXT,
+    type            TEXT NOT NULL CHECK (type IN ('folder', 'file')),
+    name            TEXT NOT NULL,
+    size            INTEGER NOT NULL DEFAULT 0,
+    mime_type       TEXT,
+    blob_key        TEXT,
+    checksum_sha256 TEXT,
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL,
+    UNIQUE (id, space_id),
+    FOREIGN KEY (parent_id, space_id) REFERENCES nodes(id, space_id) ON DELETE CASCADE,
+    CHECK ((type = 'file' AND blob_key IS NOT NULL) OR (type = 'folder' AND blob_key IS NULL))
+  );`);
+  db.prepare(
+    `INSERT INTO nodes_new (id, space_id, parent_id, type, name, size, mime_type, blob_key, checksum_sha256, created_at, updated_at)
+     SELECT id, ?, parent_id, type, name, size, mime_type, blob_key, checksum_sha256, created_at, updated_at FROM nodes`,
+  ).run(orgSpaceId);
+  db.exec(`
+  DROP TABLE nodes;
+  ALTER TABLE nodes_new RENAME TO nodes;
+  -- Names are unique per folder within a space, case-insensitively.
+  CREATE UNIQUE INDEX nodes_parent_name ON nodes (space_id, COALESCE(parent_id, ''), name COLLATE NOCASE);
+  CREATE INDEX nodes_parent ON nodes (parent_id);
+  CREATE INDEX nodes_space_name ON nodes (space_id, name COLLATE NOCASE);
+  CREATE INDEX nodes_updated ON nodes (updated_at);
+  CREATE INDEX nodes_blob ON nodes (blob_key) WHERE blob_key IS NOT NULL;
+
+  -- Every way a file can disappear (direct delete, folder delete, or a
+  -- cascade from a deleted space, group, user or organization) queues its
+  -- blob for deletion in the same transaction, so content is never orphaned.
+  CREATE TRIGGER nodes_blob_gc_delete AFTER DELETE ON nodes WHEN OLD.blob_key IS NOT NULL
+  BEGIN
+    INSERT OR IGNORE INTO blob_gc (blob_key, enqueued_at) VALUES (OLD.blob_key, CAST(strftime('%s', 'now') AS INTEGER) * 1000);
+  END;
+  CREATE TRIGGER nodes_blob_gc_replace AFTER UPDATE OF blob_key ON nodes
+    WHEN OLD.blob_key IS NOT NULL AND OLD.blob_key IS NOT NEW.blob_key
+  BEGIN
+    INSERT OR IGNORE INTO blob_gc (blob_key, enqueued_at) VALUES (OLD.blob_key, CAST(strftime('%s', 'now') AS INTEGER) * 1000);
+  END;
+
+  ALTER TABLE upload_sessions ADD COLUMN space_id TEXT REFERENCES spaces(id) ON DELETE CASCADE;
+  `);
+  db.prepare('UPDATE upload_sessions SET space_id = ?').run(orgSpaceId);
+}
+
+/**
+ * Applies pending migrations, each in its own transaction. Foreign keys are
+ * switched off while migrating (SQLite's recommended procedure for rebuilding
+ * tables, which would otherwise cascade-delete referencing rows) and the
+ * result is verified with foreign_key_check before committing.
+ */
+export function migrate(db: DatabaseSync, upTo = MIGRATIONS.length): void {
   db.exec('CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)');
   const row = db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get() as { v: number | null };
   const current = row.v ?? 0;
-  for (let i = current; i < MIGRATIONS.length; i++) {
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      db.exec(MIGRATIONS[i]!);
-      db.prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)').run(i + 1, Date.now());
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
+  if (current >= upTo) return;
+  const fkWasOn = (db.prepare('PRAGMA foreign_keys').get() as { foreign_keys: number }).foreign_keys === 1;
+  db.exec('PRAGMA foreign_keys = OFF');
+  try {
+    for (let i = current; i < upTo; i++) {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const migration = MIGRATIONS[i]!;
+        if (typeof migration === 'string') db.exec(migration);
+        else migration(db);
+        const violations = db.prepare('PRAGMA foreign_key_check').all();
+        if (violations.length) {
+          throw new Error(`Migration ${i + 1} left ${violations.length} foreign key violation(s)`);
+        }
+        db.prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)').run(i + 1, Date.now());
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
     }
+  } finally {
+    if (fkWasOn) db.exec('PRAGMA foreign_keys = ON');
   }
 }

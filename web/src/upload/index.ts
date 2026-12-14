@@ -17,7 +17,7 @@ export function getUploadManager(userId: string): UploadManager {
       manager: new UploadManager({
         transport: new XhrTransport(api),
         resumeStore: new LocalStorageResumeStore(userId),
-        ensureFolder: async (parentId, path) => (await api.ensurePath(parentId, path)).id,
+        ensureFolder: async (target, path) => (await api.ensurePath(target, path)).id,
       }),
     };
   }

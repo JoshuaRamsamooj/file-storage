@@ -12,9 +12,9 @@ afterEach(async () => {
 });
 
 const mkdir = async (name: string, parentId: string | null = null) =>
-  (await ctx.api.post('/api/folders').send({ name, parentId }).expect(201)).body;
+  (await ctx.api.post('/api/folders').send({ spaceId: ctx.space, name, parentId }).expect(201)).body;
 const list = async (query: Record<string, string | number | boolean> = {}) =>
-  (await ctx.api.get('/api/nodes').query(query).expect(200)).body;
+  (await ctx.api.get('/api/nodes').query({ spaceId: ctx.space, ...query }).expect(200)).body;
 
 async function countBlobs(): Promise<number> {
   const root = path.join(ctx.dataDir, 'blobs');
@@ -41,7 +41,7 @@ describe('folders', () => {
 
   it('enforces case-insensitive unique names per folder', async () => {
     await mkdir('Docs');
-    const res = await ctx.api.post('/api/folders').send({ name: 'docs' }).expect(409);
+    const res = await ctx.api.post('/api/folders').send({ spaceId: ctx.space, name: 'docs' }).expect(409);
     expect(res.body.error.code).toBe('NAME_CONFLICT');
     const other = await mkdir('Other');
     await mkdir('docs', other.id); // fine in a different folder
@@ -49,19 +49,19 @@ describe('folders', () => {
 
   it('validates names', async () => {
     for (const name of ['', '   ', '..', 'a/b', 'a\\b', 'x'.repeat(256), 'bad\u0001']) {
-      await ctx.api.post('/api/folders').send({ name }).expect(400);
+      await ctx.api.post('/api/folders').send({ spaceId: ctx.space, name }).expect(400);
     }
   });
 
   it('rejects unknown parents and non-folder parents', async () => {
-    await ctx.api.post('/api/folders').send({ name: 'x', parentId: '00000000-0000-4000-8000-000000000000' }).expect(404);
+    await ctx.api.post('/api/folders').send({ spaceId: ctx.space, name: 'x', parentId: '00000000-0000-4000-8000-000000000000' }).expect(404);
     const file = await uploadFile(ctx, 'f.txt', Buffer.from('x'));
-    await ctx.api.post('/api/folders').send({ name: 'x', parentId: file.id }).expect(400);
+    await ctx.api.post('/api/folders').send({ spaceId: ctx.space, name: 'x', parentId: file.id }).expect(400);
   });
 
   it('ensure-path creates missing folders idempotently', async () => {
-    const first = (await ctx.api.post('/api/folders/ensure-path').send({ path: ['a', 'b', 'c'] }).expect(200)).body;
-    const second = (await ctx.api.post('/api/folders/ensure-path').send({ path: ['A', 'b', 'c'] }).expect(200)).body;
+    const first = (await ctx.api.post('/api/folders/ensure-path').send({ spaceId: ctx.space, path: ['a', 'b', 'c'] }).expect(200)).body;
+    const second = (await ctx.api.post('/api/folders/ensure-path').send({ spaceId: ctx.space, path: ['A', 'b', 'c'] }).expect(200)).body;
     expect(second.id).toBe(first.id);
     const res = await ctx.api.get(`/api/nodes/${first.id}`).expect(200);
     expect(res.body.path.map((p: { name: string }) => p.name)).toEqual(['a', 'b', 'c']);
@@ -110,7 +110,7 @@ describe('moving', () => {
   it('moves to root with a null target', async () => {
     const a = await mkdir('a');
     const b = await mkdir('b', a.id);
-    await ctx.api.post('/api/nodes/move').send({ ids: [b.id], targetParentId: null }).expect(200);
+    await ctx.api.post('/api/nodes/move').send({ ids: [b.id], targetSpaceId: ctx.space, targetParentId: null }).expect(200);
     expect((await list()).total).toBe(2);
   });
 });
@@ -239,7 +239,7 @@ describe('api conventions', () => {
   });
 
   it('survives a restart with an interrupted completion', async () => {
-    const { body: s } = await ctx.api.post('/api/uploads').send({ fileName: 'a', size: 4 }).expect(201);
+    const { body: s } = await ctx.api.post('/api/uploads').send({ spaceId: ctx.space, fileName: 'a', size: 4 }).expect(201);
     ctx.services.db.prepare(`UPDATE upload_sessions SET status = 'completing'`).run();
     expect(ctx.services.uploads.recoverInterrupted()).toBe(1);
     expect((await ctx.api.get(`/api/uploads/${s.id}`)).body.status).toBe('pending');

@@ -24,6 +24,8 @@ let server: Server;
 let dataDir: string;
 let api: ApiClient;
 let authedFetch: FetchFn;
+/** The test user's personal space. */
+let spaceId: string;
 
 beforeEach(async () => {
   dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fss-web-test-'));
@@ -38,13 +40,14 @@ beforeEach(async () => {
   const res = await fetch(`${base}/auth/signup`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name: 'Uploader', email: 'uploader@example.com', password: 'password123' }),
+    body: JSON.stringify({ organizationName: 'Uploads Inc', name: 'Uploader', email: 'uploader@example.com', password: 'password123' }),
   });
   expect(res.status).toBe(201);
   const cookie = res.headers.getSetCookie()[0]!.split(';')[0]!;
   authedFetch = (input, init = {}) =>
     fetch(input, { ...init, headers: { ...(init.headers as Record<string, string>), cookie } });
   api = new ApiClient(base, authedFetch);
+  spaceId = (await api.spaces()).items.find((s) => s.kind === 'personal')!.id;
 });
 
 afterEach(async () => {
@@ -164,7 +167,7 @@ describe('UploadManager', () => {
     const uploaded: FsNode[] = [];
     manager.onUploaded((f) => uploaded.push(f));
 
-    manager.add([{ file, parentId: null }]);
+    manager.add([{ file, spaceId, parentId: null }]);
     const [item] = await waitFor(manager, (items) => items[0]?.status === 'done' || items[0]?.status === 'error');
 
     expect(item!.error).toBeUndefined();
@@ -172,7 +175,7 @@ describe('UploadManager', () => {
     expect(transport.calls.failures).toBeGreaterThan(5);
     expect(uploaded).toHaveLength(1);
     // Exactly one file was created even though completion responses were lost.
-    const listing = await api.list({ parentId: null });
+    const listing = await api.list({ spaceId, parentId: null });
     expect(listing.total).toBe(1);
     expect(Buffer.compare(Buffer.from(await download(uploaded[0]!.id)), Buffer.from(await file.arrayBuffer()))).toBe(0);
   });
@@ -194,7 +197,7 @@ describe('UploadManager', () => {
     };
     manager = new UploadManager({ transport, concurrentChunks: 1, ...fastRetry });
     const file = randomFile(100_000); // 25 chunks of 4096
-    const [id] = manager.add([{ file, parentId: null }]);
+    const [id] = manager.add([{ file, spaceId, parentId: null }]);
 
     await waitFor(manager, (items) => items[0]?.status === 'paused');
     expect(chunksSent).toBe(10);
@@ -218,7 +221,7 @@ describe('UploadManager', () => {
       },
     };
     const first = new UploadManager({ transport: crashing, resumeStore: store, concurrentChunks: 1, ...fastRetry });
-    first.add([{ file, parentId: null }]);
+    first.add([{ file, spaceId, parentId: null }]);
     await waitFor(first, (items) => items[0]?.status === 'error');
     first.dispose();
     expect(store.entries()).toHaveLength(1);
@@ -227,7 +230,7 @@ describe('UploadManager', () => {
     const counting = new FlakyTransport(inner, 0);
     const second = new UploadManager({ transport: counting, resumeStore: store, ...fastRetry });
     expect(second.interrupted()).toHaveLength(1);
-    second.add([{ file, parentId: null }]);
+    second.add([{ file, spaceId, parentId: null }]);
     const [item] = await waitFor(second, (items) => items[0]?.status === 'done');
     expect(item!.resumed).toBe(true);
     expect(counting.calls.create).toBe(0); // reused the existing session
@@ -240,7 +243,7 @@ describe('UploadManager', () => {
     const network = new FakeNetwork();
     network.set(false);
     const manager = new UploadManager({ transport: new FetchTransport(api), network, ...fastRetry });
-    manager.add([{ file: randomFile(10_000), parentId: null }]);
+    manager.add([{ file: randomFile(10_000), spaceId, parentId: null }]);
     await waitFor(manager, (items) => items[0]?.status === 'offline');
     network.set(true);
     await waitFor(manager, (items) => items[0]?.status === 'done');
@@ -250,13 +253,13 @@ describe('UploadManager', () => {
     const store = new MemoryResumeStore();
     const file = randomFile(20_000);
     const transport = new FetchTransport(api);
-    const session = await transport.createSession({ parentId: null, fileName: file.name, size: file.size });
-    const fp = ['root', file.name, file.size, file.lastModified].join('\u0000');
-    store.set(fp, { uploadId: session.id, fileName: file.name, size: file.size, parentId: null, relativeDir: [], savedAt: Date.now() });
+    const session = await transport.createSession({ spaceId, parentId: null, fileName: file.name, size: file.size });
+    const fp = [spaceId, 'root', file.name, file.size, file.lastModified].join('\u0000');
+    store.set(fp, { uploadId: session.id, fileName: file.name, size: file.size, spaceId, spaceId, parentId: null, relativeDir: [], savedAt: Date.now() });
     await transport.abort(session.id);
 
     const manager = new UploadManager({ transport, resumeStore: store, ...fastRetry });
-    manager.add([{ file, parentId: null }]);
+    manager.add([{ file, spaceId, parentId: null }]);
     const [item] = await waitFor(manager, (items) => items[0]?.status === 'done');
     expect(item!.resumed).toBe(false);
   });
@@ -264,16 +267,16 @@ describe('UploadManager', () => {
   it('creates folder structure for folder uploads', async () => {
     const manager = new UploadManager({
       transport: new FetchTransport(api),
-      ensureFolder: async (parentId, p) => (await api.ensurePath(parentId, p)).id,
+      ensureFolder: async (target, p) => (await api.ensurePath(target, p)).id,
       ...fastRetry,
     });
     manager.add([
-      { file: randomFile(100, 'a.txt'), parentId: null, relativeDir: ['proj', 'src'] },
-      { file: randomFile(100, 'b.txt'), parentId: null, relativeDir: ['proj', 'src'] },
-      { file: randomFile(100, 'readme.md'), parentId: null, relativeDir: ['proj'] },
+      { file: randomFile(100, 'a.txt'), spaceId, parentId: null, relativeDir: ['proj', 'src'] },
+      { file: randomFile(100, 'b.txt'), spaceId, parentId: null, relativeDir: ['proj', 'src'] },
+      { file: randomFile(100, 'readme.md'), spaceId, parentId: null, relativeDir: ['proj'] },
     ]);
     await waitFor(manager, (items) => items.every((i) => i.status === 'done'));
-    const found = await api.list({ parentId: null, recursive: true, sort: 'name' });
+    const found = await api.list({ spaceId, parentId: null, recursive: true, sort: 'name' });
     expect(found.items.map((n) => [n.path!.map((p) => p.name).join('/'), n.name])).toEqual([
       ['', 'proj'],
       ['proj', 'src'],
@@ -300,7 +303,7 @@ describe('UploadManager', () => {
       },
     };
     manager = new UploadManager({ transport, concurrentChunks: 1, ...fastRetry });
-    manager.add([{ file: randomFile(50_000), parentId: null }]);
+    manager.add([{ file: randomFile(50_000), spaceId, parentId: null }]);
     await waitFor(manager, (items) => items[0]?.status === 'canceled');
     await new Promise((r) => setTimeout(r, 50));
     await expect(api.getUpload(sessionId!)).rejects.toMatchObject({ status: 404 });
@@ -308,7 +311,7 @@ describe('UploadManager', () => {
 
   it('reports non-retryable errors', async () => {
     const manager = new UploadManager({ transport: new FetchTransport(api), ...fastRetry });
-    manager.add([{ file: randomFile(10, 'bad/name'), parentId: null }]);
+    manager.add([{ file: randomFile(10, 'bad/name'), spaceId, parentId: null }]);
     const [item] = await waitFor(manager, (items) => items[0]?.status === 'error');
     expect(item!.error).toMatch(/invalid characters/);
   });
@@ -330,7 +333,7 @@ describe('authentication', () => {
     const anon = new ApiClient(api.baseUrl); // no session cookie
     anon.onUnauthorized = () => unauthorized++;
     const manager = new UploadManager({ transport: new FetchTransport(anon), ...fastRetry });
-    manager.add([{ file: randomFile(100), parentId: null }]);
+    manager.add([{ file: randomFile(100), spaceId, parentId: null }]);
     const [item] = await waitFor(manager, (items) => items[0]?.status === 'error');
     expect(item!.error).toBe('Sign in to continue');
     expect(unauthorized).toBe(1); // 401 is not retried

@@ -1,23 +1,25 @@
 import { useEffect, useRef, useState } from 'react';
-import { api } from '../../api/client';
-import type { FsNode } from '../../api/types';
+import type { ViewerFile } from '../../api/types';
 import { formatBytes, typeLabel } from '../../lib/format';
 import { OPENABLE_KINDS, previewKind } from '../../viewer/preview';
 import { Icon, NodeIcon } from '../Icon';
+import { useContentSource } from './ContentSource';
 import { ImageView, MediaView, PdfView, TextView, Unsupported } from './renderers';
 
-interface Props {
+interface Props<T extends ViewerFile> {
   /** Files that can be stepped through with ←/→ (usually the current listing). */
-  files: FsNode[];
+  files: T[];
   index: number;
   onIndexChange: (index: number) => void;
   onClose: () => void;
-  onDownload: (node: FsNode) => void;
+  onDownload: (node: T) => void;
 }
 
 /** Full-screen viewer for images, video, audio, PDFs, text/code, JSON and CSV. */
-export function FileViewer({ files, index, onIndexChange, onClose, onDownload }: Props) {
+export function FileViewer<T extends ViewerFile>({ files, index, onIndexChange, onClose, onDownload: download }: Props<T>) {
   const node = files[index]!;
+  const content = useContentSource();
+  const onDownload = () => download(node);
   const kind = previewKind(node);
   const [detail, setDetail] = useState<string | null>(null);
   const closeBtn = useRef<HTMLButtonElement>(null);
@@ -52,12 +54,12 @@ export function FileViewer({ files, index, onIndexChange, onClose, onDownload }:
   // Warm the cache for neighbouring images so stepping through photos is instant.
   useEffect(() => {
     for (const n of [files[index - 1], files[index + 1]]) {
-      if (n && previewKind(n) === 'image') new Image().src = api.downloadUrl(n.id);
+      if (n && previewKind(n) === 'image') new Image().src = content.downloadUrl(n.id);
     }
-  }, [files, index]);
+  }, [files, index, content]);
 
   const meta = [typeLabel(node.mimeType, node.type), formatBytes(node.size), detail].filter(Boolean).join(' · ');
-  const url = api.downloadUrl(node.id);
+  const url = content.downloadUrl(node.id);
 
   return (
     <div className="viewer" role="dialog" aria-modal="true" aria-label={`Preview of ${node.name}`}>
@@ -76,11 +78,11 @@ export function FileViewer({ files, index, onIndexChange, onClose, onDownload }:
             </span>
           )}
           {OPENABLE_KINDS.has(kind) && (
-            <a className="viewer-btn" href={api.inlineUrl(node.id)} target="_blank" rel="noopener noreferrer" title="Open in new tab">
+            <a className="viewer-btn" href={content.inlineUrl(node.id)} target="_blank" rel="noopener noreferrer" title="Open in new tab">
               <Icon name="external" /> <span>Open</span>
             </a>
           )}
-          <button className="viewer-btn" onClick={() => onDownload(node)} title="Download">
+          <button className="viewer-btn" onClick={onDownload} title="Download">
             <Icon name="download" /> <span>Download</span>
           </button>
           <button ref={closeBtn} className="viewer-btn icon-only" onClick={onClose} title="Close (Esc)" aria-label="Close preview">

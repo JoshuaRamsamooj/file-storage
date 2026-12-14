@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
-import { api } from '../../api/client';
 import { errorMessage } from '../../api/errors';
-import type { FsNode } from '../../api/types';
+import type { ViewerFile } from '../../api/types';
+import { useContentSource } from './ContentSource';
 import { formatBytes } from '../../lib/format';
 import {
   CSV_PREVIEW_ROWS,
@@ -15,7 +15,7 @@ import {
 import { FORMAT_LABELS, diagnoseImage, isTransient, type ImageProblem } from '../../viewer/diagnose';
 import { Icon, NodeIcon } from '../Icon';
 
-export function Unsupported({ node, message, onDownload }: { node: FsNode; message: string; onDownload: (n: FsNode) => void }) {
+export function Unsupported({ node, message, onDownload }: { node: ViewerFile; message: string; onDownload: (n: ViewerFile) => void }) {
   return (
     <div className="viewer-message">
       <NodeIcon type="file" category={node.category} />
@@ -32,21 +32,22 @@ export function ImageView({
   onDetail,
   onDownload,
 }: {
-  node: FsNode;
+  node: ViewerFile;
   onDetail: (d: string) => void;
-  onDownload: (n: FsNode) => void;
+  onDownload: (n: ViewerFile) => void;
 }) {
   const [fit, setFit] = useState(true);
   const [attempt, setAttempt] = useState(0);
   const [state, setState] = useState<'loading' | 'diagnosing' | 'ready' | 'failed'>('loading');
   const [problem, setProblem] = useState<ImageProblem | null>(null);
   // A changed URL forces a fresh request, so a retry can't be served a bad cached copy.
-  const src = attempt === 0 ? api.downloadUrl(node.id) : `${api.downloadUrl(node.id)}?attempt=${attempt}`;
+  const content = useContentSource();
+  const src = attempt === 0 ? content.downloadUrl(node.id) : `${content.downloadUrl(node.id)}?attempt=${attempt}`;
 
   useEffect(() => {
     if (state !== 'diagnosing') return;
     const ctl = new AbortController();
-    diagnoseImage(api, node, ctl.signal)
+    diagnoseImage(content, node, ctl.signal)
       .then((p) => {
         if (attempt === 0 && isTransient(p)) {
           setAttempt(1); // one automatic retry
@@ -58,7 +59,7 @@ export function ImageView({
       })
       .catch(() => {});
     return () => ctl.abort();
-  }, [state, attempt, node]);
+  }, [state, attempt, node, content]);
 
   const retry = () => {
     setProblem(null);
@@ -96,10 +97,10 @@ function ImageProblemView({
   onRetry,
   onDownload,
 }: {
-  node: FsNode;
+  node: ViewerFile;
   problem: ImageProblem;
   onRetry: () => void;
-  onDownload: (n: FsNode) => void;
+  onDownload: (n: ViewerFile) => void;
 }) {
   const ext = node.name.includes('.') ? node.name.split('.').pop()!.toUpperCase() : 'image';
   let message: string;
@@ -165,8 +166,8 @@ export function MediaView({
 }: {
   kind: 'video' | 'audio';
   url: string;
-  node: FsNode;
-  onDownload: (n: FsNode) => void;
+  node: ViewerFile;
+  onDownload: (n: ViewerFile) => void;
 }) {
   const [failed, setFailed] = useState(false);
   if (failed) {
@@ -183,10 +184,11 @@ export function MediaView({
   );
 }
 
-export function PdfView({ node }: { node: FsNode }) {
+export function PdfView({ node }: { node: ViewerFile }) {
+  const content = useContentSource();
   return (
     <div className="pdf-view">
-      <iframe src={api.inlineUrl(node.id)} title={node.name} />
+      <iframe src={content.inlineUrl(node.id)} title={node.name} />
     </div>
   );
 }
@@ -203,18 +205,19 @@ export function TextView({
   onDetail,
   onDownload,
 }: {
-  node: FsNode;
+  node: ViewerFile;
   kind: 'text' | 'json' | 'csv';
   onDetail: (d: string) => void;
-  onDownload: (n: FsNode) => void;
+  onDownload: (n: ViewerFile) => void;
 }) {
   const [state, setState] = useState<TextState>({ status: 'loading' });
   const [wrap, setWrap] = useState(false);
   const [raw, setRaw] = useState(false);
+  const source = useContentSource();
 
   useEffect(() => {
     const ctl = new AbortController();
-    api
+    source
       .readHead(node.id, node.size, TEXT_PREVIEW_BYTES, ctl.signal)
       .then(({ bytes, truncated }) => {
         if (looksBinary(bytes)) setState({ status: 'binary' });
@@ -224,7 +227,7 @@ export function TextView({
         if (err?.name !== 'AbortError') setState({ status: 'error', message: errorMessage(err) });
       });
     return () => ctl.abort();
-  }, [node.id, node.size]);
+  }, [node.id, node.size, source]);
 
   const content = useMemo(() => {
     if (state.status !== 'ready') return null;

@@ -16,7 +16,8 @@ export function nodeRoutes(nodes: NodeService): Router {
   /** List a folder or search (recursive=true) with filters, sorting and pagination. */
   r.get('/nodes', (req, res) => {
     const q = listQuery.parse(req.query);
-    const result = nodes.list({
+    const result = nodes.list(req.principal, {
+      spaceId: q.spaceId,
       parentId: q.parentId,
       recursive: q.recursive,
       text: q.q,
@@ -35,38 +36,38 @@ export function nodeRoutes(nodes: NodeService): Router {
   });
 
   r.get('/nodes/:id', (req, res) => {
-    res.json(nodes.getWithPath(id.parse(req.params.id)));
+    res.json(nodes.getWithPath(req.principal, id.parse(req.params.id)));
   });
 
   r.patch('/nodes/:id', (req, res) => {
     const { name } = renameBody.parse(req.body);
-    res.json(nodes.rename(id.parse(req.params.id), name));
+    res.json(nodes.rename(req.principal, id.parse(req.params.id), name));
   });
 
   r.delete('/nodes/:id', (req, res) => {
-    nodes.delete([id.parse(req.params.id)]);
+    nodes.delete(req.principal, [id.parse(req.params.id)]);
     res.status(204).end();
   });
 
   r.post('/nodes/move', (req, res) => {
-    const { ids, targetParentId } = moveBody.parse(req.body);
-    res.json({ items: nodes.move(ids, targetParentId) });
+    const { ids, targetSpaceId, targetParentId } = moveBody.parse(req.body);
+    res.json({ items: nodes.move(req.principal, ids, { spaceId: targetSpaceId, parentId: targetParentId }) });
   });
 
   r.post('/nodes/delete', (req, res) => {
     const { ids } = deleteBody.parse(req.body);
-    res.json(nodes.delete(ids));
+    res.json(nodes.delete(req.principal, ids));
   });
 
   r.post('/folders', (req, res) => {
-    const { parentId, name } = createFolderBody.parse(req.body);
-    res.status(201).json(nodes.createFolder(parentId, name));
+    const { spaceId, parentId, name } = createFolderBody.parse(req.body);
+    res.status(201).json(nodes.createFolder(req.principal, { spaceId, parentId }, name));
   });
 
   /** Creates any missing folders along `path` (used for folder drag-and-drop uploads). */
   r.post('/folders/ensure-path', (req, res) => {
-    const { parentId, path } = ensurePathBody.parse(req.body);
-    res.json(nodes.ensureFolderPath(parentId, path));
+    const { spaceId, parentId, path } = ensurePathBody.parse(req.body);
+    res.json(nodes.ensureFolderPath(req.principal, { spaceId, parentId }, path));
   });
 
   return r;

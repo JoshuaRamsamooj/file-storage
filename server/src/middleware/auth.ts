@@ -14,7 +14,7 @@ export function requireAuth(auth: AuthService) {
     const principal = token ? auth.authenticate(token) : null;
     if (!principal) throw new AppError(401, 'UNAUTHENTICATED', 'Sign in to continue');
     req.principal = principal;
-    req.log = req.log.child({ userId: principal.id });
+    req.log = req.log.child({ userId: principal.id, orgId: principal.orgId });
     next();
   };
 }

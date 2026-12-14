@@ -6,6 +6,8 @@ export interface ResumeRecord {
   uploadId: string;
   fileName: string;
   size: number;
+  /** Missing on records saved before spaces existed. */
+  spaceId?: string;
   parentId: string | null;
   relativeDir: string[];
   savedAt: number;

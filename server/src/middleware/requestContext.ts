@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import type { Logger } from '../logger.js';
-import type { Principal } from '../services/AuthService.js';
+import type { Principal } from '../domain.js';
 
 declare global {
   // eslint-disable-next-line @typescript-eslint/no-namespace

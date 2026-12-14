@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { SORT_FIELDS } from '../domain.js';
+import { ORG_ROLES, SHARE_ROLES, SORT_FIELDS } from '../domain.js';
 import { CATEGORIES } from '../lib/mime.js';
 
 const ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -12,8 +12,11 @@ const parentIdQuery = z
   .optional()
   .transform((v) => (v === undefined || v === 'root' ? null : v));
 
-/** Folder id in a JSON body; null or absent means the root folder. */
+/** Folder id in a JSON body; null or absent means the top level of the space. */
 const parentIdBody = id.nullable().optional().transform((v) => v ?? null);
+
+/** Space id; required whenever no parent folder is given (the service enforces this). */
+const spaceId = id.nullable().optional().transform((v) => v ?? null);
 
 const bool = z
   .enum(['true', 'false', '1', '0'])
@@ -37,6 +40,7 @@ const timestamp = z
 const nonNegInt = z.coerce.number().int().min(0);
 
 export const listQuery = z.object({
+  spaceId,
   parentId: parentIdQuery,
   recursive: bool,
   q: z.string().trim().max(255).optional().transform((v) => v || undefined),
@@ -54,15 +58,20 @@ export const listQuery = z.object({
 
 const name = z.string().max(1024);
 
-export const createFolderBody = z.object({ parentId: parentIdBody, name });
-export const ensurePathBody = z.object({ parentId: parentIdBody, path: z.array(name).min(1).max(64) });
+export const createFolderBody = z.object({ spaceId, parentId: parentIdBody, name });
+export const ensurePathBody = z.object({ spaceId, parentId: parentIdBody, path: z.array(name).min(1).max(64) });
 export const renameBody = z.object({ name });
-export const moveBody = z.object({ ids: z.array(id).min(1).max(1000), targetParentId: parentIdBody });
+export const moveBody = z.object({
+  ids: z.array(id).min(1).max(1000),
+  targetSpaceId: spaceId,
+  targetParentId: parentIdBody,
+});
 export const deleteBody = z.object({ ids: z.array(id).min(1).max(1000) });
 
 const conflictStrategy = z.enum(['rename', 'replace', 'fail']);
 
 export const createUploadBody = z.object({
+  spaceId,
   parentId: parentIdBody,
   fileName: name,
   size: z.number().int().min(0),
@@ -76,3 +85,55 @@ export const completeUploadBody = z.object({ onConflict: conflictStrategy.option
 
 export const chunkParams = z.object({ id, index: z.coerce.number().int().min(0) });
 export const sha256Header = z.string().regex(/^[0-9a-f]{64}$/i).optional();
+
+// ------------------------------------------------------------ accounts & organizations
+
+export const email = z
+  .string()
+  .trim()
+  .max(254)
+  .regex(/^[^\s@]+@[^\s@]+\.[^\s@]+$/, 'Enter a valid email address');
+// Upper bound keeps hashing cost bounded for hostile input.
+export const password = z
+  .string()
+  .min(8, 'Password must be at least 8 characters')
+  .max(128, 'Password must be at most 128 characters');
+export const personName = z.string().trim().min(1, 'Name is required').max(100, 'Name must be at most 100 characters');
+const organizationName = z
+  .string()
+  .trim()
+  .min(1, 'Organization name is required')
+  .max(100, 'Organization name must be at most 100 characters');
+
+/** Registers a new organization; the user becomes its first admin. */
+export const signUpBody = z.object({ organizationName, name: personName, email, password });
+export const acceptInvitationBody = z.object({ name: personName, password });
+export const inviteToken = z.string().min(1).max(256);
+
+const role = z.enum(ORG_ROLES);
+export const updateOrgBody = z
+  .object({
+    name: organizationName.optional(),
+    sharing: z.object({ publicLinks: z.boolean().optional(), externalSharing: z.boolean().optional() }).optional(),
+  })
+  .refine((b) => b.name !== undefined || b.sharing !== undefined, 'Nothing to update');
+export const memberRoleBody = z.object({ role });
+export const createInvitationBody = z.object({ email, role: role.default('member') });
+const groupName = z.string().max(1024);
+export const createGroupBody = z.object({ name: groupName, memberIds: z.array(id).max(1000).default([]) });
+export const renameGroupBody = z.object({ name: groupName });
+export const groupMemberParams = z.object({ id, userId: id });
+
+// ------------------------------------------------------------ sharing
+
+export const shareBody = z.object({ email, role: z.enum(SHARE_ROLES).default('viewer') });
+export const shareRoleBody = z.object({ role: z.enum(SHARE_ROLES) });
+/** `expiresAt`: ISO-8601 date/time, or null/absent for a link that never expires. */
+export const linkBody = z
+  .object({ expiresAt: z.iso.datetime({ offset: true }).nullable().optional() })
+  .default({})
+  .transform((b) => ({ expiresAt: b.expiresAt ? Date.parse(b.expiresAt) : null }));
+/** Public link tokens are 43 base64url characters; anything else cannot match. */
+export const linkToken = z.string().regex(/^[\w-]{16,128}$/, 'Invalid link');
+/** Same search, filters, sorting and paging as /nodes; the folder defaults to the linked folder. */
+export const publicListQuery = listQuery.omit({ spaceId: true, parentId: true }).extend({ parentId: id.optional() });

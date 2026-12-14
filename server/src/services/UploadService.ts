@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
 import type { Config } from '../config.js';
 import { transaction, type Db } from '../db/database.js';
-import type { ConflictStrategy } from '../domain.js';
+import type { ConflictStrategy, Principal } from '../domain.js';
 import { AppError, badRequest, conflict, notFound, payloadTooLarge } from '../errors.js';
 import { resolveMimeType } from '../lib/mime.js';
 import { normalizeName } from '../lib/names.js';
@@ -15,6 +15,7 @@ type UploadStatus = 'pending' | 'completing' | 'completed';
 
 interface SessionRow {
   id: string;
+  space_id: string | null;
   parent_id: string | null;
   file_name: string;
   size: number;
@@ -32,6 +33,8 @@ interface SessionRow {
 }
 
 export interface CreateUploadInput {
+  /** Required when `parentId` is null (upload to the top of a space). */
+  spaceId?: string | null;
   parentId: string | null;
   fileName: string;
   size: number;
@@ -45,6 +48,7 @@ export interface CreateUploadInput {
 
 export interface UploadSessionDto {
   id: string;
+  spaceId: string | null;
   parentId: string | null;
   fileName: string;
   size: number;
@@ -96,7 +100,8 @@ export class UploadService {
     private readonly now: () => number = Date.now,
   ) {}
 
-  create(userId: string, input: CreateUploadInput): UploadSessionDto {
+  create(actor: Principal, input: CreateUploadInput): UploadSessionDto {
+    const userId = actor.id;
     const fileName = normalizeName(input.fileName);
     if (input.size > this.config.maxFileSize) {
       throw payloadTooLarge(`File exceeds the maximum size of ${this.config.maxFileSize} bytes`);
@@ -105,9 +110,9 @@ export class UploadService {
     const totalChunks = Math.ceil(input.size / chunkSize);
     const onConflict = input.onConflict ?? 'rename';
 
-    this.nodes.requireFolder(input.parentId);
+    const target = this.nodes.resolveLocation(actor, { spaceId: input.spaceId, parentId: input.parentId });
     // Fail fast rather than after transferring the whole file.
-    if (onConflict === 'fail' && this.nodes.repo.findChildByName(input.parentId, fileName)) {
+    if (onConflict === 'fail' && this.nodes.repo.findChildByName(target.spaceId, target.parentId, fileName)) {
       throw conflict('NAME_CONFLICT', `An item named "${fileName}" already exists in this folder`, { name: fileName });
     }
 
@@ -116,13 +121,14 @@ export class UploadService {
     this.db
       .prepare(
         `INSERT INTO upload_sessions
-           (id, parent_id, file_name, size, mime_type, chunk_size, total_chunks, checksum_sha256, on_conflict,
+           (id, space_id, parent_id, file_name, size, mime_type, chunk_size, total_chunks, checksum_sha256, on_conflict,
             status, created_at, updated_at, expires_at, user_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)`,
       )
       .run(
         id,
-        input.parentId,
+        target.spaceId,
+        target.parentId,
         fileName,
         input.size,
         resolveMimeType(fileName, input.mimeType),
@@ -135,23 +141,24 @@ export class UploadService {
         now + this.config.uploadSessionTtlMs,
         userId,
       );
-    this.logger.info('upload.created', { uploadId: id, userId, size: input.size, chunkSize, totalChunks });
-    return this.get(id, userId);
+    this.logger.info('upload.created', { uploadId: id, userId, spaceId: target.spaceId, size: input.size, chunkSize, totalChunks });
+    return this.get(id, actor);
   }
 
-  get(id: string, userId: string): UploadSessionDto {
-    const s = this.requireSession(id, userId);
+  get(id: string, actor: Principal): UploadSessionDto {
+    const s = this.requireSession(id, actor.id);
     const chunks = this.db.prepare('SELECT idx, size FROM upload_chunks WHERE upload_id = ? ORDER BY idx').all(id) as {
       idx: number;
       size: number;
     }[];
     let file: NodeDto | undefined;
     if (s.status === 'completed' && s.result_node_id) {
-      const node = this.nodes.repo.findById(s.result_node_id);
+      const node = this.nodes.findAccessible(actor, s.result_node_id);
       if (node) file = toDto(node);
     }
     return {
       id: s.id,
+      spaceId: s.space_id,
       parentId: s.parent_id,
       fileName: s.file_name,
       size: s.size,
@@ -169,11 +176,12 @@ export class UploadService {
 
   async putChunk(
     id: string,
-    userId: string,
+    actor: Principal,
     index: number,
     body: Readable,
     opts: { contentLength?: number; sha256?: string } = {},
   ): Promise<ChunkResult> {
+    const userId = actor.id;
     const s = this.requirePending(id, userId);
     if (!Number.isInteger(index) || index < 0 || index >= s.total_chunks) {
       throw badRequest(`Chunk index must be between 0 and ${s.total_chunks - 1}`);
@@ -226,9 +234,10 @@ export class UploadService {
     return { index, size: written.size, sha256: written.sha256, receivedChunks: count, totalChunks: s.total_chunks };
   }
 
-  async complete(id: string, userId: string, opts: { onConflict?: ConflictStrategy } = {}): Promise<NodeDto> {
+  async complete(id: string, actor: Principal, opts: { onConflict?: ConflictStrategy } = {}): Promise<NodeDto> {
+    const userId = actor.id;
     const s = this.requireSession(id, userId);
-    if (s.status === 'completed') return this.completedFile(s);
+    if (s.status === 'completed') return this.completedFile(actor, s);
     if (s.status === 'completing' || this.completing.has(id)) {
       throw conflict('UPLOAD_COMPLETING', 'Upload is already being finalized; retry shortly');
     }
@@ -287,8 +296,15 @@ export class UploadService {
       const node = transaction(this.db, () => {
         const current = this.requireSession(id, userId);
         if (current.status !== 'completing') throw conflict('UPLOAD_ABORTED', 'Upload was aborted');
-        const created = this.nodes.createFileInTransaction({
+        // Resolved (and access-checked) again: the user may have lost access
+        // (to the space, or a share was revoked) since the upload started, and a destination folder
+        // that was moved to another space takes its uploads with it.
+        const location = this.nodes.resolveLocation(actor, {
           parentId: s.parent_id,
+          spaceId: s.parent_id ? null : s.space_id,
+        });
+        const created = this.nodes.createFileInTransaction({
+          location,
           name: s.file_name,
           size,
           mimeType: s.mime_type,
@@ -331,7 +347,8 @@ export class UploadService {
   }
 
   /** Idempotent. Only the owner can abort; other users' sessions are left untouched. */
-  async abort(id: string, userId: string): Promise<void> {
+  async abort(id: string, actor: Principal): Promise<void> {
+    const userId = actor.id;
     const row = this.db.prepare('SELECT status FROM upload_sessions WHERE id = ? AND user_id = ?').get(id, userId) as
       | { status: UploadStatus }
       | undefined;
@@ -380,8 +397,8 @@ export class UploadService {
     return size;
   }
 
-  private completedFile(s: SessionRow): NodeDto {
-    const node = s.result_node_id ? this.nodes.repo.findById(s.result_node_id) : null;
+  private completedFile(actor: Principal, s: SessionRow): NodeDto {
+    const node = s.result_node_id ? this.nodes.findAccessible(actor, s.result_node_id) : null;
     if (!node) throw notFound('Uploaded file');
     return toDto(node);
   }

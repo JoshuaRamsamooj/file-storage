@@ -7,11 +7,11 @@ export function uploadRoutes(uploads: UploadService): Router {
 
   r.post('/uploads', (req, res) => {
     const body = createUploadBody.parse(req.body);
-    res.status(201).json(uploads.create(req.principal.id, body));
+    res.status(201).json(uploads.create(req.principal, body));
   });
 
   r.get('/uploads/:id', (req, res) => {
-    res.json(uploads.get(id.parse(req.params.id), req.principal.id));
+    res.json(uploads.get(id.parse(req.params.id), req.principal));
   });
 
   /** Raw chunk bytes (application/octet-stream). Idempotent; optional X-Chunk-Sha256 is verified. */
@@ -20,17 +20,17 @@ export function uploadRoutes(uploads: UploadService): Router {
     const sha256 = sha256Header.parse(req.header('x-chunk-sha256'));
     const lengthHeader = req.header('content-length');
     const contentLength = lengthHeader !== undefined ? Number(lengthHeader) : undefined;
-    const result = await uploads.putChunk(uploadId, req.principal.id, index, req, { contentLength, sha256 });
+    const result = await uploads.putChunk(uploadId, req.principal, index, req, { contentLength, sha256 });
     res.json(result);
   });
 
   r.post('/uploads/:id/complete', async (req, res) => {
     const opts = completeUploadBody.parse(req.body ?? {});
-    res.json(await uploads.complete(id.parse(req.params.id), req.principal.id, opts));
+    res.json(await uploads.complete(id.parse(req.params.id), req.principal, opts));
   });
 
   r.delete('/uploads/:id', async (req, res) => {
-    await uploads.abort(id.parse(req.params.id), req.principal.id);
+    await uploads.abort(id.parse(req.params.id), req.principal);
     res.status(204).end();
   });
 

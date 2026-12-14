@@ -1,25 +1,44 @@
-import { useRef, type DragEvent, type MouseEvent } from 'react';
-import type { FsNode, SortField } from '../api/types';
-import { dragState, useDropTarget } from '../hooks/useDropTarget';
-import { NODE_DRAG_TYPE, type PickedItems } from '../lib/dnd';
-import { formatBytes, formatDate, typeLabel } from '../lib/format';
-import { Icon, NodeIcon } from './Icon';
+import { useRef, type DragEvent, type MouseEvent, type ReactNode } from 'react';
+import type { BrowserItem, SortField } from '../../api/types';
+import { dragState, useDropTarget } from '../../hooks/useDropTarget';
+import { NODE_DRAG_TYPE, type PickedItems } from '../../lib/dnd';
+import { formatBytes, formatDate, typeLabel } from '../../lib/format';
+import { Icon, NodeIcon } from '../Icon';
+import { actionApplies, type ItemAction } from './actions';
 
-export type RowAction = 'download' | 'rename' | 'move' | 'delete';
+/** An extra column, e.g. "Shared by" in Shared with me. */
+export interface ExtraColumn<T> {
+  key: string;
+  label: string;
+  className?: string;
+  render: (item: T) => ReactNode;
+}
 
-interface Props {
-  items: FsNode[];
+export interface FileTableProps<T extends BrowserItem> {
+  items: T[];
   selected: Set<string>;
   onSelectionChange: (ids: Set<string>) => void;
   sort: SortField;
   order: 'asc' | 'desc';
-  onSort: (field: SortField) => void;
-  searchMode: boolean;
-  onOpen: (node: FsNode) => void;
-  onNavigate: (folderId: string | null) => void;
-  onAction: (action: RowAction, node: FsNode) => void;
-  onDropNodes: (ids: string[], targetId: string | null) => void;
-  onDropFiles: (items: Promise<PickedItems>, targetId: string | null) => void;
+  /** Omit to make columns unsortable. */
+  onSort?: (field: SortField) => void;
+  /** Show where each item lives (search results). */
+  showLocation: boolean;
+  /** Name of the top of what is being browsed, first part of the location column (null: the path starts there). */
+  locationRoot: (item: T) => string | null;
+  onOpen: (item: T) => void;
+  onOpenLocation: (item: T) => void;
+  onDownload: (item: T) => void;
+  /** Actions the user is allowed to take, already filtered by access. */
+  actions: ItemAction<T>[];
+  /** Runs an action for a row (the browser expands it to the selection). */
+  onAction: (action: ItemAction<T>, item: T) => void;
+  /** Rows can be dragged (to move them). */
+  draggable: boolean;
+  /** Dropping items or OS files onto a folder row; omit to disable. */
+  onDropNodes?: (ids: string[], folder: T) => void;
+  onDropFiles?: (items: Promise<PickedItems>, folder: T) => void;
+  extraColumns?: ExtraColumn<T>[];
 }
 
 const COLUMNS: { field: SortField; label: string; className: string }[] = [
@@ -29,8 +48,9 @@ const COLUMNS: { field: SortField; label: string; className: string }[] = [
   { field: 'updatedAt', label: 'Modified', className: 'col-modified' },
 ];
 
-export function FileTable(props: Props) {
-  const { items, selected, onSelectionChange, sort, order, onSort, searchMode } = props;
+/** The file list used everywhere: folders, search results, Shared with me and public links. */
+export function FileTable<T extends BrowserItem>(props: FileTableProps<T>) {
+  const { items, selected, onSelectionChange, sort, order, onSort, showLocation, extraColumns = [] } = props;
   const anchor = useRef<number | null>(null);
 
   const handleRowClick = (e: MouseEvent, index: number) => {
@@ -82,71 +102,62 @@ export function FileTable(props: Props) {
           {COLUMNS.map((c) => (
             <th
               key={c.field}
-              className={`${c.className} sortable`}
+              className={`${c.className} ${onSort ? 'sortable' : ''}`}
               aria-sort={sort === c.field ? (order === 'asc' ? 'ascending' : 'descending') : 'none'}
-              onClick={() => onSort(c.field)}
+              onClick={() => onSort?.(c.field)}
             >
               {c.label}
               {sort === c.field && <span className="sort-arrow">{order === 'asc' ? '▲' : '▼'}</span>}
             </th>
           ))}
-          {searchMode && <th className="col-location">Location</th>}
+          {extraColumns.map((c) => (
+            <th key={c.key} className={c.className}>{c.label}</th>
+          ))}
+          {showLocation && <th className="col-location">Location</th>}
           <th className="col-actions" aria-label="Actions" />
         </tr>
       </thead>
       <tbody>
         {items.map((node, i) => (
-          <Row
-            key={node.id}
-            node={node}
-            index={i}
-            selectedIds={selected}
-            onRowClick={handleRowClick}
-            onToggle={toggle}
-            {...props}
-          />
+          <Row key={node.id} node={node} index={i} onRowClick={handleRowClick} onToggle={toggle} table={props} />
         ))}
       </tbody>
     </table>
   );
 }
 
-function Row({
+function Row<T extends BrowserItem>({
   node,
   index,
-  selectedIds,
   onRowClick,
   onToggle,
-  onSelectionChange,
-  searchMode,
-  onOpen,
-  onNavigate,
-  onAction,
-  onDropNodes,
-  onDropFiles,
-}: Props & {
-  node: FsNode;
+  table,
+}: {
+  node: T;
   index: number;
-  selectedIds: Set<string>;
   onRowClick: (e: MouseEvent, index: number) => void;
   onToggle: (index: number) => void;
+  table: FileTableProps<T>;
 }) {
+  const { selected, onSelectionChange, showLocation, locationRoot, onOpen, onOpenLocation, onDownload, actions, onAction } = table;
+  const { draggable, onDropNodes, onDropFiles, extraColumns = [] } = table;
   const isFolder = node.type === 'folder';
-  const isSelected = selectedIds.has(node.id);
+  const isSelected = selected.has(node.id);
   const drop = useDropTarget(
     isFolder
       ? {
-          onDropNodes: (ids) => onDropNodes(ids, node.id),
-          onDropFiles: (items) => onDropFiles(items, node.id),
+          onDropNodes: onDropNodes && ((ids) => onDropNodes(ids, node)),
+          onDropFiles: onDropFiles && ((items) => onDropFiles(items, node)),
           canDropNodes: () => !dragState.ids.includes(node.id),
         }
       : {},
   );
 
   const onDragStart = (e: DragEvent) => {
-    const ids = isSelected ? [...selectedIds] : [node.id];
+    const ids = isSelected ? [...selected] : [node.id];
     if (!isSelected) onSelectionChange(new Set([node.id]));
     dragState.ids = ids;
+    dragState.items = table.items.filter((n) => ids.includes(n.id));
     e.dataTransfer.effectAllowed = 'move';
     e.dataTransfer.setData(NODE_DRAG_TYPE, JSON.stringify(ids));
     e.dataTransfer.setData('text/plain', ids.length === 1 ? node.name : `${ids.length} items`);
@@ -158,14 +169,18 @@ function Row({
     setTimeout(() => ghost.remove(), 0);
   };
 
-  const location = node.path ?? [];
+  const rootName = locationRoot(node);
+  const location = [...(rootName === null ? [] : [rootName]), ...(node.path ?? []).map((p) => p.name)].join(' / ');
   return (
     <tr
       className={`${isSelected ? 'selected' : ''} ${drop.isOver ? 'drop-over' : ''}`}
       aria-selected={isSelected}
-      draggable
-      onDragStart={onDragStart}
-      onDragEnd={() => (dragState.ids = [])}
+      draggable={draggable}
+      onDragStart={draggable ? onDragStart : undefined}
+      onDragEnd={() => {
+        dragState.ids = [];
+        dragState.items = [];
+      }}
       onClick={(e) => onRowClick(e, index)}
       onDoubleClick={() => onOpen(node)}
       {...drop.props}
@@ -186,22 +201,30 @@ function Row({
           >
             {node.name}
           </button>
+          {node.shared && (
+            <span className="shared-mark" title="Shared" aria-label="Shared">
+              <Icon name="share" size={14} />
+            </span>
+          )}
         </span>
       </td>
       <td className="col-size">{isFolder ? '—' : formatBytes(node.size)}</td>
       <td className="col-type">{typeLabel(node.mimeType, node.type)}</td>
       <td className="col-modified">{formatDate(node.updatedAt)}</td>
-      {searchMode && (
+      {extraColumns.map((c) => (
+        <td key={c.key} className={c.className}>{c.render(node)}</td>
+      ))}
+      {showLocation && (
         <td className="col-location">
           <button
             className="link muted"
-            title={['All files', ...location.map((p) => p.name)].join(' / ')}
+            title={location}
             onClick={(e) => {
               e.stopPropagation();
-              onNavigate(node.parentId);
+              onOpenLocation(node);
             }}
           >
-            {location.length ? location.map((p) => p.name).join(' / ') : 'All files'}
+            {location}
           </button>
         </td>
       )}
@@ -213,19 +236,23 @@ function Row({
             </button>
           )}
           {!isFolder && (
-            <button className="icon-btn" title="Download" aria-label={`Download ${node.name}`} onClick={() => onAction('download', node)}>
+            <button className="icon-btn" title="Download" aria-label={`Download ${node.name}`} onClick={() => onDownload(node)}>
               <Icon name="download" />
             </button>
           )}
-          <button className="icon-btn" title="Rename" aria-label={`Rename ${node.name}`} onClick={() => onAction('rename', node)}>
-            <Icon name="edit" />
-          </button>
-          <button className="icon-btn" title="Move" aria-label={`Move ${node.name}`} onClick={() => onAction('move', node)}>
-            <Icon name="move" />
-          </button>
-          <button className="icon-btn danger" title="Delete" aria-label={`Delete ${node.name}`} onClick={() => onAction('delete', node)}>
-            <Icon name="trash" />
-          </button>
+          {actions
+            .filter((a) => actionApplies(a, [node]))
+            .map((a) => (
+              <button
+                key={a.id}
+                className={`icon-btn ${a.danger ? 'danger' : ''}`}
+                title={a.label}
+                aria-label={`${a.label} ${node.name}`}
+                onClick={() => onAction(a, node)}
+              >
+                <Icon name={a.icon} />
+              </button>
+            ))}
         </div>
       </td>
     </tr>

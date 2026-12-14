@@ -8,10 +8,22 @@ type AuthState =
   | { status: 'signed-out'; reason?: 'expired' }
   | { status: 'signed-in'; user: User };
 
+export interface SignUpInput {
+  organizationName: string;
+  name: string;
+  email: string;
+  password: string;
+}
+
 interface AuthContextValue {
   state: AuthState;
   signIn(email: string, password: string): Promise<void>;
-  signUp(name: string, email: string, password: string): Promise<void>;
+  /** Registers a new organization with the caller as its admin. */
+  signUp(input: SignUpInput): Promise<void>;
+  /** Creates an account in the inviting organization. */
+  acceptInvitation(token: string, name: string, password: string): Promise<void>;
+  /** Reloads the signed-in user (e.g. after their role or organization name changed). */
+  refreshUser(): Promise<void>;
   signOut(): Promise<void>;
 }
 
@@ -61,9 +73,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setState({ status: 'signed-in', user });
   }, []);
 
-  const signUp = useCallback(async (name: string, email: string, password: string) => {
-    const { user } = await api.signUp({ name, email, password });
+  const signUp = useCallback(async (input: SignUpInput) => {
+    const { user } = await api.signUp(input);
     setState({ status: 'signed-in', user });
+  }, []);
+
+  const acceptInvitation = useCallback(async (token: string, name: string, password: string) => {
+    const { user } = await api.acceptInvitation(token, { name, password });
+    setState({ status: 'signed-in', user });
+  }, []);
+
+  const refreshUser = useCallback(async () => {
+    const { user } = await api.me();
+    setState((s) => (s.status === 'signed-in' ? { status: 'signed-in', user } : s));
   }, []);
 
   const signOut = useCallback(async () => {
@@ -75,7 +97,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const value = useMemo(() => ({ state, signIn, signUp, signOut }), [state, signIn, signUp, signOut]);
+  const value = useMemo(
+    () => ({ state, signIn, signUp, acceptInvitation, refreshUser, signOut }),
+    [state, signIn, signUp, acceptInvitation, refreshUser, signOut],
+  );
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
 

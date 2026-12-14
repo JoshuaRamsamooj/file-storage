@@ -26,6 +26,8 @@ export interface Config {
   sessionTtlMs: number;
   /** Send the session cookie with the Secure flag (requires HTTPS). */
   cookieSecure: boolean;
+  /** Organization invitation links expire after this long. */
+  invitationTtlMs: number;
 }
 
 const MiB = 1024 * 1024;
@@ -65,6 +67,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       .filter(Boolean),
     sessionTtlMs: int(env, 'SESSION_TTL_MS', 7 * 24 * 60 * 60 * 1000),
     cookieSecure: env.COOKIE_SECURE ? env.COOKIE_SECURE === 'true' : env.NODE_ENV === 'production',
+    invitationTtlMs: int(env, 'INVITATION_TTL_MS', 7 * 24 * 60 * 60 * 1000),
   };
   if (config.minChunkSize > config.maxChunkSize) {
     throw new Error('Invalid configuration: MIN_CHUNK_SIZE exceeds MAX_CHUNK_SIZE');

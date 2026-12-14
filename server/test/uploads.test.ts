@@ -31,7 +31,7 @@ describe('chunked uploads', () => {
 
   it('accepts chunks out of order, retried, and reports progress for resume', async () => {
     const data = randomBytes(5000);
-    const { body: s } = await ctx.api.post('/api/uploads').send({ fileName: 'a.bin', size: 5000, chunkSize: 1024 }).expect(201);
+    const { body: s } = await ctx.api.post('/api/uploads').send({ spaceId: ctx.space, fileName: 'a.bin', size: 5000, chunkSize: 1024 }).expect(201);
     expect(s.totalChunks).toBe(5);
     const chunk = (i: number) => data.subarray(i * 1024, (i + 1) * 1024);
 
@@ -60,7 +60,7 @@ describe('chunked uploads', () => {
 
   it('rejects chunks with wrong size or checksum without clobbering a good chunk', async () => {
     const data = randomBytes(2048);
-    const { body: s } = await ctx.api.post('/api/uploads').send({ fileName: 'a.bin', size: 2048, chunkSize: 1024 }).expect(201);
+    const { body: s } = await ctx.api.post('/api/uploads').send({ spaceId: ctx.space, fileName: 'a.bin', size: 2048, chunkSize: 1024 }).expect(201);
     const good = data.subarray(0, 1024);
     await putChunk(s.id, 0, good, sha256(good)).expect(200);
 
@@ -78,7 +78,7 @@ describe('chunked uploads', () => {
   });
 
   it('rejects out-of-range chunk indices', async () => {
-    const { body: s } = await ctx.api.post('/api/uploads').send({ fileName: 'a.bin', size: 10, chunkSize: 4 }).expect(201);
+    const { body: s } = await ctx.api.post('/api/uploads').send({ spaceId: ctx.space, fileName: 'a.bin', size: 10, chunkSize: 4 }).expect(201);
     await putChunk(s.id, 3, Buffer.alloc(2)).expect(400);
   });
 
@@ -86,7 +86,7 @@ describe('chunked uploads', () => {
     const data = randomBytes(100);
     const { body: s } = await ctx.api
       .post('/api/uploads')
-      .send({ fileName: 'a.bin', size: 100, checksumSha256: sha256(Buffer.from('other')) })
+      .send({ spaceId: ctx.space, fileName: 'a.bin', size: 100, checksumSha256: sha256(Buffer.from('other')) })
       .expect(201);
     await putChunk(s.id, 0, data).expect(200);
     const res = await ctx.api.post(`/api/uploads/${s.id}/complete`).send({}).expect(422);
@@ -113,7 +113,7 @@ describe('chunked uploads', () => {
     expect(replaced.id).toBe(a.id);
     expect(replaced.size).toBe(5);
 
-    const res = await ctx.api.post('/api/uploads').send({ fileName: 'report.pdf', size: 1, onConflict: 'fail' }).expect(409);
+    const res = await ctx.api.post('/api/uploads').send({ spaceId: ctx.space, fileName: 'report.pdf', size: 1, onConflict: 'fail' }).expect(409);
     expect(res.body.error.code).toBe('NAME_CONFLICT');
 
     // The replaced blob is queued for garbage collection and then removed.
@@ -121,7 +121,7 @@ describe('chunked uploads', () => {
   });
 
   it('aborts uploads and removes staged data', async () => {
-    const { body: s } = await ctx.api.post('/api/uploads').send({ fileName: 'a.bin', size: 8, chunkSize: 4 }).expect(201);
+    const { body: s } = await ctx.api.post('/api/uploads').send({ spaceId: ctx.space, fileName: 'a.bin', size: 8, chunkSize: 4 }).expect(201);
     await putChunk(s.id, 0, Buffer.alloc(4)).expect(200);
     await ctx.api.delete(`/api/uploads/${s.id}`).expect(204);
     await ctx.api.get(`/api/uploads/${s.id}`).expect(404);
@@ -129,7 +129,7 @@ describe('chunked uploads', () => {
   });
 
   it('expires idle sessions and sweeps orphaned staging directories', async () => {
-    const { body: s } = await ctx.api.post('/api/uploads').send({ fileName: 'a.bin', size: 8, chunkSize: 4 }).expect(201);
+    const { body: s } = await ctx.api.post('/api/uploads').send({ spaceId: ctx.space, fileName: 'a.bin', size: 8, chunkSize: 4 }).expect(201);
     await putChunk(s.id, 0, Buffer.alloc(4)).expect(200);
     ctx.services.db.prepare('UPDATE upload_sessions SET expires_at = 0').run();
     await ctx.api.get(`/api/uploads/${s.id}`).expect(404);
@@ -138,7 +138,7 @@ describe('chunked uploads', () => {
   });
 
   it('recovers when staged chunk files were lost', async () => {
-    const { body: s } = await ctx.api.post('/api/uploads').send({ fileName: 'a.bin', size: 8, chunkSize: 4 }).expect(201);
+    const { body: s } = await ctx.api.post('/api/uploads').send({ spaceId: ctx.space, fileName: 'a.bin', size: 8, chunkSize: 4 }).expect(201);
     await putChunk(s.id, 0, Buffer.alloc(4)).expect(200);
     await putChunk(s.id, 1, Buffer.alloc(4)).expect(200);
     await fs.rm(path.join(ctx.dataDir, 'staging', s.id), { recursive: true });
@@ -151,15 +151,15 @@ describe('chunked uploads', () => {
   it('enforces the maximum file size and raises chunk size to respect maxChunks', async () => {
     await ctx.cleanup();
     ctx = await setup({ maxFileSize: 1000, maxChunks: 10 });
-    await ctx.api.post('/api/uploads').send({ fileName: 'big', size: 1001 }).expect(413);
-    const { body } = await ctx.api.post('/api/uploads').send({ fileName: 'ok', size: 1000, chunkSize: 4 }).expect(201);
+    await ctx.api.post('/api/uploads').send({ spaceId: ctx.space, fileName: 'big', size: 1001 }).expect(413);
+    const { body } = await ctx.api.post('/api/uploads').send({ spaceId: ctx.space, fileName: 'ok', size: 1000, chunkSize: 4 }).expect(201);
     expect(body.chunkSize).toBe(100);
     expect(body.totalChunks).toBe(10);
   });
 
   it('fails the upload if the destination folder is deleted mid-upload', async () => {
-    const folder = (await ctx.api.post('/api/folders').send({ name: 'dest' }).expect(201)).body;
-    const { body: s } = await ctx.api.post('/api/uploads').send({ parentId: folder.id, fileName: 'a', size: 4 }).expect(201);
+    const folder = (await ctx.api.post('/api/folders').send({ spaceId: ctx.space, name: 'dest' }).expect(201)).body;
+    const { body: s } = await ctx.api.post('/api/uploads').send({ spaceId: ctx.space, parentId: folder.id, fileName: 'a', size: 4 }).expect(201);
     await ctx.api.delete(`/api/nodes/${folder.id}`).expect(204);
     await putChunk(s.id, 0, Buffer.alloc(4)).expect(404);
   });
@@ -198,7 +198,7 @@ describe('downloads', () => {
   });
 
   it('refuses to download folders', async () => {
-    const folder = (await ctx.api.post('/api/folders').send({ name: 'f' })).body;
+    const folder = (await ctx.api.post('/api/folders').send({ spaceId: ctx.space, name: 'f' })).body;
     await ctx.api.get(`/api/files/${folder.id}/content`).expect(400);
   });
 });

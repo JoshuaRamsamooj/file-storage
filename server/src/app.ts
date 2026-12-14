@@ -7,6 +7,9 @@ import { cors, requestContext, securityHeaders } from './middleware/requestConte
 import { authRoutes } from './routes/auth.js';
 import { fileRoutes } from './routes/files.js';
 import { nodeRoutes } from './routes/nodes.js';
+import { orgRoutes } from './routes/org.js';
+import { publicRoutes } from './routes/public.js';
+import { shareRoutes } from './routes/shares.js';
 import { uploadRoutes } from './routes/uploads.js';
 
 export function createApp(services: Services): express.Express {
@@ -26,11 +29,14 @@ export function createApp(services: Services): express.Express {
     res.json({ status: 'ok' });
   });
   api.use(requireSameOrigin(services.config.corsOrigins));
-  api.use(authRoutes(services.auth, services.config));
+  api.use(authRoutes(services.auth, services.orgs, services.config));
+  api.use(publicRoutes(services.shares, services.nodes));
   // Everything below requires a signed-in user.
   api.use(requireAuth(services.auth));
+  api.use(orgRoutes(services.orgs, services.spaces));
   api.use(nodeRoutes(services.nodes));
   api.use(fileRoutes(services.nodes));
+  api.use(shareRoutes(services.shares));
   api.use(uploadRoutes(services.uploads));
   api.use(notFoundHandler);
   app.use('/api', api);

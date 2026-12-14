@@ -2,17 +2,46 @@ import { NetworkError, toApiError } from './errors';
 import type {
   CreateUploadInput,
   FsNode,
+  Group,
+  Invitation,
+  InvitationPreview,
   ListParams,
   ListResult,
+  Member,
+  Organization,
+  OrgRole,
   PathSegment,
+  Permission,
+  Place,
+  PublicLinkInfo,
+  PublicNode,
+  Share,
+  SharedItem,
+  ShareLink,
+  ShareRole,
+  Sharing,
+  SharingPolicy,
+  Space,
   UploadSession,
   User,
 } from './types';
 
+/** Body fields addressing a folder, or the top level of a space. */
+const placeBody = (p: Place) => (p.folderId ? { parentId: p.folderId } : { spaceId: p.spaceId, parentId: null });
+
 export type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
+/** Where file content comes from: the signed-in API, or a public link. */
+export interface ContentSource {
+  downloadUrl(id: string): string;
+  /** URL that displays the file in the browser when its type allows it (the server decides). */
+  inlineUrl(id: string): string;
+  /** Reads up to `maxBytes` from the start of a file (Range request). */
+  readHead(id: string, size: number, maxBytes: number, signal?: AbortSignal): Promise<{ bytes: Uint8Array; truncated: boolean }>;
+}
+
 /** Thin typed wrapper over the REST API. */
-export class ApiClient {
+export class ApiClient implements ContentSource {
   /** Called when a request is rejected because the session is missing or expired. */
   onUnauthorized: (() => void) | undefined;
 
@@ -55,8 +84,17 @@ export class ApiClient {
     return this.request('GET', '/auth/me', undefined, signal);
   }
 
-  signUp(input: { name: string; email: string; password: string }): Promise<{ user: User }> {
+  /** Registers a new organization with the caller as its admin. */
+  signUp(input: { organizationName: string; name: string; email: string; password: string }): Promise<{ user: User }> {
     return this.request('POST', '/auth/signup', input);
+  }
+
+  getInvitation(token: string, signal?: AbortSignal): Promise<{ invitation: InvitationPreview }> {
+    return this.request('GET', `/auth/invitations/${encodeURIComponent(token)}`, undefined, signal);
+  }
+
+  acceptInvitation(token: string, input: { name: string; password: string }): Promise<{ user: User }> {
+    return this.request('POST', `/auth/invitations/${encodeURIComponent(token)}/accept`, input);
   }
 
   signIn(input: { email: string; password: string }): Promise<{ user: User }> {
@@ -65,6 +103,10 @@ export class ApiClient {
 
   signOut(): Promise<void> {
     return this.request('POST', '/auth/signout');
+  }
+
+  spaces(signal?: AbortSignal): Promise<{ items: Space[] }> {
+    return this.request('GET', '/spaces', undefined, signal);
   }
 
   list(params: ListParams, signal?: AbortSignal): Promise<ListResult> {
@@ -77,24 +119,30 @@ export class ApiClient {
     return this.request('GET', `/nodes?${qs}`, undefined, signal);
   }
 
-  get(id: string, signal?: AbortSignal): Promise<{ node: FsNode; path: PathSegment[] }> {
+  /** The item, its path (from the shared item, for items shared with the user) and the user's access. */
+  get(id: string, signal?: AbortSignal): Promise<{ node: FsNode; path: PathSegment[]; permission: Permission }> {
     return this.request('GET', `/nodes/${id}`, undefined, signal);
   }
 
-  createFolder(parentId: string | null, name: string): Promise<FsNode> {
-    return this.request('POST', '/folders', { parentId, name });
+  createFolder(place: Place, name: string): Promise<FsNode> {
+    return this.request('POST', '/folders', { ...placeBody(place), name });
   }
 
-  ensurePath(parentId: string | null, path: string[]): Promise<FsNode> {
-    return this.request('POST', '/folders/ensure-path', { parentId, path });
+  ensurePath(target: { spaceId: string; parentId: string | null }, path: string[]): Promise<FsNode> {
+    return this.request('POST', '/folders/ensure-path', {
+      ...placeBody({ spaceId: target.spaceId, folderId: target.parentId }),
+      path,
+    });
   }
 
   rename(id: string, name: string): Promise<FsNode> {
     return this.request('PATCH', `/nodes/${id}`, { name });
   }
 
-  move(ids: string[], targetParentId: string | null): Promise<{ items: FsNode[] }> {
-    return this.request('POST', '/nodes/move', { ids, targetParentId });
+  /** Moves items into a folder or the top of a space, possibly in another space. */
+  move(ids: string[], target: Place): Promise<{ items: FsNode[] }> {
+    const { spaceId, parentId } = placeBody(target);
+    return this.request('POST', '/nodes/move', { ids, targetSpaceId: spaceId, targetParentId: parentId });
   }
 
   remove(ids: string[]): Promise<{ deleted: number }> {
@@ -110,12 +158,20 @@ export class ApiClient {
     return `${this.baseUrl}/files/${id}/content?disposition=inline`;
   }
 
-  /** Reads up to `maxBytes` from the start of a file (Range request). */
-  async readHead(id: string, size: number, maxBytes: number, signal?: AbortSignal): Promise<{ bytes: Uint8Array; truncated: boolean }> {
+  readHead(id: string, size: number, maxBytes: number, signal?: AbortSignal): Promise<{ bytes: Uint8Array; truncated: boolean }> {
+    return this.readHeadFrom(this.downloadUrl(id), size, maxBytes, signal);
+  }
+
+  private async readHeadFrom(
+    url: string,
+    size: number,
+    maxBytes: number,
+    signal?: AbortSignal,
+  ): Promise<{ bytes: Uint8Array; truncated: boolean }> {
     const truncated = size > maxBytes;
     let res: Response;
     try {
-      res = await this.fetch(this.downloadUrl(id), {
+      res = await this.fetch(url, {
         signal,
         credentials: 'include',
         headers: truncated ? { Range: `bytes=0-${maxBytes - 1}` } : undefined,
@@ -147,6 +203,132 @@ export class ApiClient {
 
   abortUpload(id: string): Promise<void> {
     return this.request('DELETE', `/uploads/${id}`);
+  }
+
+  // ---------------------------------------------------------------- organization
+
+  organization(): Promise<{ organization: Organization }> {
+    return this.request('GET', '/org');
+  }
+
+  renameOrganization(name: string): Promise<{ organization: Organization }> {
+    return this.request('PATCH', '/org', { name });
+  }
+
+  setSharingPolicy(sharing: Partial<SharingPolicy>): Promise<{ organization: Organization }> {
+    return this.request('PATCH', '/org', { sharing });
+  }
+
+  members(signal?: AbortSignal): Promise<{ items: Member[] }> {
+    return this.request('GET', '/org/members', undefined, signal);
+  }
+
+  setMemberRole(userId: string, role: OrgRole): Promise<Member> {
+    return this.request('PATCH', `/org/members/${userId}`, { role });
+  }
+
+  removeMember(userId: string): Promise<void> {
+    return this.request('DELETE', `/org/members/${userId}`);
+  }
+
+  invitations(signal?: AbortSignal): Promise<{ items: Invitation[] }> {
+    return this.request('GET', '/org/invitations', undefined, signal);
+  }
+
+  invite(email: string, role: OrgRole): Promise<{ invitation: Invitation; token: string }> {
+    return this.request('POST', '/org/invitations', { email, role });
+  }
+
+  revokeInvitation(id: string): Promise<void> {
+    return this.request('DELETE', `/org/invitations/${id}`);
+  }
+
+  groups(signal?: AbortSignal): Promise<{ items: Group[] }> {
+    return this.request('GET', '/org/groups', undefined, signal);
+  }
+
+  createGroup(name: string, memberIds: string[] = []): Promise<Group> {
+    return this.request('POST', '/org/groups', { name, memberIds });
+  }
+
+  renameGroup(id: string, name: string): Promise<Group> {
+    return this.request('PATCH', `/org/groups/${id}`, { name });
+  }
+
+  deleteGroup(id: string): Promise<void> {
+    return this.request('DELETE', `/org/groups/${id}`);
+  }
+
+  addGroupMember(groupId: string, userId: string): Promise<Group> {
+    return this.request('PUT', `/org/groups/${groupId}/members/${userId}`);
+  }
+
+  removeGroupMember(groupId: string, userId: string): Promise<Group> {
+    return this.request('DELETE', `/org/groups/${groupId}/members/${userId}`);
+  }
+
+  // ---------------------------------------------------------------- sharing
+
+  /** Who an item is shared with and its public link (members of its space only). */
+  sharing(nodeId: string, signal?: AbortSignal): Promise<Sharing> {
+    return this.request('GET', `/nodes/${nodeId}/sharing`, undefined, signal);
+  }
+
+  /** Shares an item with a user by email, or changes their role if already shared. */
+  share(nodeId: string, email: string, role: ShareRole): Promise<Share> {
+    return this.request('POST', `/nodes/${nodeId}/shares`, { email, role });
+  }
+
+  setShareRole(shareId: string, role: ShareRole): Promise<Share> {
+    return this.request('PATCH', `/shares/${shareId}`, { role });
+  }
+
+  /** Revokes a share, or (for the recipient) removes the item from "Shared with me". */
+  removeShare(shareId: string): Promise<void> {
+    return this.request('DELETE', `/shares/${shareId}`);
+  }
+
+  /** Creates the public link, or changes its expiry (the URL stays the same). */
+  setLink(nodeId: string, expiresAt: string | null): Promise<ShareLink> {
+    return this.request('PUT', `/nodes/${nodeId}/link`, { expiresAt });
+  }
+
+  removeLink(nodeId: string): Promise<void> {
+    return this.request('DELETE', `/nodes/${nodeId}/link`);
+  }
+
+  sharedWithMe(signal?: AbortSignal): Promise<{ items: SharedItem[] }> {
+    return this.request('GET', '/shared-with-me', undefined, signal);
+  }
+
+  // ---------------------------------------------------------------- public links (no sign-in)
+
+  publicLink(token: string, signal?: AbortSignal): Promise<PublicLinkInfo> {
+    return this.request('GET', `/public/links/${encodeURIComponent(token)}`, undefined, signal);
+  }
+
+  publicNode(token: string, id: string, signal?: AbortSignal): Promise<{ node: PublicNode; path: PathSegment[] }> {
+    return this.request('GET', `/public/links/${encodeURIComponent(token)}/nodes/${id}`, undefined, signal);
+  }
+
+  /** Lists or searches a folder under a folder link; same parameters as list() (spaceId is ignored). */
+  publicList(token: string, params: ListParams, signal?: AbortSignal): Promise<{ items: PublicNode[]; total: number }> {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (k === 'spaceId' || v === undefined || v === null || v === '') continue;
+      qs.set(k, String(v));
+    }
+    return this.request('GET', `/public/links/${encodeURIComponent(token)}/nodes?${qs}`, undefined, signal);
+  }
+
+  /** File content reached through a public link. */
+  publicContent(token: string): ContentSource {
+    const base = `${this.baseUrl}/public/links/${encodeURIComponent(token)}/files`;
+    return {
+      downloadUrl: (id) => `${base}/${id}/content`,
+      inlineUrl: (id) => `${base}/${id}/content?disposition=inline`,
+      readHead: (id, size, maxBytes, signal) => this.readHeadFrom(`${base}/${id}/content`, size, maxBytes, signal),
+    };
   }
 }
 

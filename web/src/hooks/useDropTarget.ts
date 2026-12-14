@@ -1,4 +1,5 @@
 import { useState, type DragEvent } from 'react';
+import type { BrowserItem } from '../api/types';
 import { collectDroppedFiles, isFileDrag, isNodeDrag, readNodeDrag, type PickedItems } from '../lib/dnd';
 
 export interface DropHandlers {
@@ -47,5 +48,8 @@ export function useDropTarget({ onDropNodes, onDropFiles, canDropNodes }: DropHa
   };
 }
 
-/** Ids being dragged right now (dataTransfer contents are unreadable during dragover). */
-export const dragState: { ids: string[] } = { ids: [] };
+/**
+ * What is being dragged right now (dataTransfer contents are unreadable
+ * during dragover): the ids, and the items as listed where the drag started.
+ */
+export const dragState: { ids: string[]; items: BrowserItem[] } = { ids: [], items: [] };

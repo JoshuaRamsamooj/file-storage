@@ -1,57 +1,105 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api/client';
 import { errorMessage } from './api/errors';
-import type { FsNode, PathSegment, SortField } from './api/types';
-import { Breadcrumbs } from './components/Breadcrumbs';
-import { FileTable, type RowAction } from './components/FileTable';
-import { EMPTY_FILTERS, Filters, filterParams, isFiltering, type FilterState } from './components/Filters';
-import { FolderTree } from './components/FolderTree';
+import type { FsNode, ListParams, PathSegment, Permission, Place, Space } from './api/types';
+import type { ItemAction } from './components/browser/actions';
+import type { CrumbRoot } from './components/browser/Breadcrumbs';
+import { FileBrowser, type DropTarget } from './components/browser/FileBrowser';
+import { EMPTY_FILTERS, type FilterState, type SearchScope } from './components/browser/Filters';
+import { SPACE_ICONS, SpaceTrees } from './components/browser/FolderTree';
+import { TopBar } from './components/browser/TopBar';
 import { Icon } from './components/Icon';
 import { ConfirmDialog, PromptDialog } from './components/Modal';
 import { MoveDialog } from './components/MoveDialog';
+import { ShareDialog } from './components/ShareDialog';
+import { SharedWithMe } from './components/SharedWithMe';
 import { useToast } from './components/Toasts';
 import { UploadPanel } from './components/UploadPanel';
-import { FileViewer } from './components/viewer/FileViewer';
-import { useDebounced } from './hooks/useDebounced';
-import { useDropTarget } from './hooks/useDropTarget';
-import { useFolderLocation } from './hooks/useHashLocation';
+import { dragState } from './hooks/useDropTarget';
+import { placeHash, useRoute } from './hooks/useHashLocation';
+import { OrgAdmin } from './components/admin/OrgAdmin';
 import { filesFromInput, type PickedItems } from './lib/dnd';
 import { UserMenu } from './components/auth/UserMenu';
 import { useCurrentUser } from './components/auth/AuthProvider';
 import { getUploadManager } from './upload';
-
-const PAGE_SIZE = 100;
 
 type DialogState =
   | { kind: 'new-folder' }
   | { kind: 'rename'; node: FsNode }
   | { kind: 'move'; nodes: FsNode[] }
   | { kind: 'delete'; nodes: FsNode[] }
+  | { kind: 'confirm-move'; ids: string[]; target: Place; space: Space }
+  | { kind: 'share'; node: FsNode }
   | null;
+
+const ACTIVE_UPLOAD = ['queued', 'preparing', 'uploading', 'retrying', 'offline', 'completing'];
+
+const listNodes = (params: ListParams, signal?: AbortSignal) => api.list(params, signal);
 
 export function App() {
   const toast = useToast();
   const user = useCurrentUser();
-  const [folderId, navigate] = useFolderLocation();
+  const [route, go] = useRoute();
+  const navigate = useCallback((p: Place) => go(placeHash(p)), [go]);
+
+  // ------------------------------------------------------------ spaces
+
+  const [spaces, setSpaces] = useState<Space[] | null>(null);
+  const [spacesVersion, setSpacesVersion] = useState(0);
+  const reloadSpaces = useCallback(() => setSpacesVersion((v) => v + 1), []);
+  useEffect(() => {
+    const ctl = new AbortController();
+    api
+      .spaces(ctl.signal)
+      .then((r) => setSpaces(r.items))
+      .catch((err) => {
+        if (err?.name !== 'AbortError') toast(`Could not load your spaces: ${errorMessage(err)}`, 'error');
+      });
+    return () => ctl.abort();
+  }, [spacesVersion, toast]);
+  const spaceNames = useMemo(() => Object.fromEntries((spaces ?? []).map((s) => [s.id, s.name])), [spaces]);
+
+  const filesRoute = route.view === 'files' ? route : null;
+  const folderId = filesRoute?.folderId ?? null;
+  /**
+   * The space of the folder in the URL and the user's access to it, once
+   * looked up (folder links don't name their space, and the folder may be
+   * one that was shared with the user).
+   */
+  const [folderInfo, setFolderInfo] = useState<{ id: string; spaceId: string; permission: Permission } | null>(null);
+  const personalId = spaces?.find((s) => s.kind === 'personal')?.id ?? null;
+  const spaceId = filesRoute?.spaceId ?? (folderId ? (folderInfo?.id === folderId ? folderInfo.spaceId : null) : personalId);
+  const place = useMemo<Place | null>(() => (spaceId ? { spaceId, folderId } : null), [spaceId, folderId]);
+  const space = spaces?.find((s) => s.id === spaceId);
+  /** Space members manage everything; items shared with the user may be view-only. */
+  const permission: Permission = folderId && folderInfo?.id === folderId ? folderInfo.permission : 'manage';
+  const viaShare = permission !== 'manage';
+  const canEdit = permission !== 'view';
+
+  // A space link the user can no longer use (e.g. removed from the group).
+  useEffect(() => {
+    if (spaces && filesRoute?.spaceId && !spaces.some((s) => s.id === filesRoute.spaceId)) {
+      toast('That space is not available to you', 'error');
+      go('#/');
+    }
+  }, [spaces, filesRoute?.spaceId, go, toast]);
+
+  // Invitation links are for new accounts.
+  useEffect(() => {
+    if (route.view === 'invite') {
+      toast(`You are already signed in as ${user.email}. Sign out to accept an invitation with a new account.`, 'info');
+      go('#/');
+    }
+  }, [route.view, user.email, go, toast]);
+
   const [path, setPath] = useState<PathSegment[]>([]);
   const [filters, setFilters] = useState<FilterState>(EMPTY_FILTERS);
-  const debouncedFilters = useDebounced(filters, 250);
-  const [sort, setSort] = useState<SortField>('name');
-  const [order, setOrder] = useState<'asc' | 'desc'>('asc');
-  const [items, setItems] = useState<FsNode[]>([]);
-  const [total, setTotal] = useState(0);
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [selected, setSelected] = useState<Set<string>>(new Set());
   const [version, setVersion] = useState(0);
   const [dialog, setDialog] = useState<DialogState>(null);
-  /** Files the viewer can step through, and which one is shown. */
-  const [viewer, setViewer] = useState<{ files: FsNode[]; index: number } | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const folderInput = useRef<HTMLInputElement>(null);
 
   const refresh = useCallback(() => setVersion((v) => v + 1), []);
-  const searchMode = isFiltering(debouncedFilters);
 
   // ------------------------------------------------------------ uploads
 
@@ -72,7 +120,7 @@ export function App() {
   // Warn before closing the tab mid-upload (uploads can still be resumed later).
   useEffect(() => {
     const onUnload = (e: BeforeUnloadEvent) => {
-      if (manager.getSnapshot().some((i) => ['queued', 'preparing', 'uploading', 'retrying', 'offline', 'completing'].includes(i.status))) {
+      if (manager.getSnapshot().some((i) => ACTIVE_UPLOAD.includes(i.status))) {
         e.preventDefault();
       }
     };
@@ -81,20 +129,26 @@ export function App() {
   }, [manager]);
 
   const startUploads = useCallback(
-    async (picked: PickedItems | Promise<PickedItems>, targetId: string | null) => {
+    async (picked: PickedItems | Promise<PickedItems>, target: Place) => {
+      // Targets in the user's own spaces are always writable; anything else is the shared folder being shown.
+      if (!canEdit && !spaces?.some((s) => s.id === target.spaceId)) {
+        toast('You have view-only access to this folder', 'error');
+        return;
+      }
       try {
         const { files, emptyDirs } = await picked;
-        for (const dir of emptyDirs) await api.ensurePath(targetId, dir);
-        if (files.length) manager.add(files.map((f) => ({ file: f.file, parentId: targetId, relativeDir: f.relativeDir })));
+        const dest = { spaceId: target.spaceId, parentId: target.folderId };
+        for (const dir of emptyDirs) await api.ensurePath(dest, dir);
+        if (files.length) manager.add(files.map((f) => ({ file: f.file, ...dest, relativeDir: f.relativeDir })));
         if (emptyDirs.length && !files.length) refresh();
       } catch (err) {
         toast(`Could not read dropped items: ${errorMessage(err)}`, 'error');
       }
     },
-    [manager, refresh, toast],
+    [manager, refresh, toast, canEdit, spaces],
   );
 
-  // ------------------------------------------------------------ data loading
+  // ------------------------------------------------------------ current folder
 
   useEffect(() => {
     if (!folderId) {
@@ -105,265 +159,218 @@ export function App() {
     api
       .get(folderId, ctl.signal)
       .then((r) => {
-        if (r.node.type !== 'folder') navigate(r.node.parentId);
-        else setPath(r.path);
+        if (r.node.type !== 'folder') {
+          // A file link: show its folder, unless the file itself is all that was shared.
+          if (r.permission === 'manage' || r.path.length > 1) navigate({ spaceId: r.node.spaceId, folderId: r.node.parentId });
+          else go('#/shared');
+        } else {
+          setPath(r.path);
+          setFolderInfo({ id: r.node.id, spaceId: r.node.spaceId, permission: r.permission });
+        }
       })
       .catch((err) => {
         if (err?.name === 'AbortError') return;
-        toast('That folder no longer exists', 'error');
-        navigate(null);
+        toast('That folder no longer exists or is not available to you', 'error');
+        go('#/');
       });
     return () => ctl.abort();
-  }, [folderId, version, navigate, toast]);
+  }, [folderId, version, navigate, go, toast]);
 
-  const query = useMemo(
-    () => ({ ...filterParams(debouncedFilters, folderId), sort, order }),
-    [debouncedFilters, folderId, sort, order],
-  );
-
-  useEffect(() => {
-    const ctl = new AbortController();
-    setLoading(true);
-    api
-      .list({ ...query, limit: PAGE_SIZE, offset: 0 }, ctl.signal)
-      .then((r) => {
-        setItems(r.items);
-        setTotal(r.total);
-        setLoadError(null);
-        // Keep only selections that are still visible.
-        setSelected((sel) => new Set(r.items.filter((n) => sel.has(n.id)).map((n) => n.id)));
-      })
-      .catch((err) => {
-        if (err?.name !== 'AbortError') setLoadError(errorMessage(err));
-      })
-      .finally(() => !ctl.signal.aborted && setLoading(false));
-    return () => ctl.abort();
-  }, [query, version]);
-
-  useEffect(() => setSelected(new Set()), [folderId]);
-
-  const loadMore = async () => {
-    try {
-      const r = await api.list({ ...query, limit: PAGE_SIZE, offset: items.length });
-      setItems((prev) => [...prev, ...r.items.filter((n) => !prev.some((p) => p.id === n.id))]);
-      setTotal(r.total);
-    } catch (err) {
-      toast(errorMessage(err), 'error');
-    }
-  };
-
-  // ------------------------------------------------------------ actions
-
-  const selectedNodes = items.filter((n) => selected.has(n.id));
-
-  const download = (nodes: FsNode[]) => {
-    const files = nodes.filter((n) => n.type === 'file');
-    if (files.length < nodes.length) toast('Folders cannot be downloaded yet; skipped', 'info');
-    // Native browser downloads: streamed to disk, resumable by the browser.
-    files.forEach((f, i) =>
-      setTimeout(() => {
-        const a = document.createElement('a');
-        a.href = api.downloadUrl(f.id);
-        a.download = f.name;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-      }, i * 400),
-    );
-  };
+  // ------------------------------------------------------------ moves
 
   const moveNodes = useCallback(
-    async (ids: string[], targetId: string | null) => {
-      if (targetId && ids.includes(targetId)) return;
-      await api.move(ids, targetId);
-      toast(`Moved ${ids.length} item${ids.length === 1 ? '' : 's'}`, 'success');
-      setSelected(new Set());
+    async (ids: string[], target: Place) => {
+      if (target.folderId && ids.includes(target.folderId)) return;
+      await api.move(ids, target);
+      const where = spaces?.find((s) => s.id === target.spaceId);
+      toast(`Moved ${ids.length} item${ids.length === 1 ? '' : 's'}${where && target.spaceId !== spaceId ? ` to “${where.name}”` : ''}`, 'success');
       refresh();
     },
-    [refresh, toast],
+    [refresh, toast, spaces, spaceId],
   );
-  /** Drag-and-drop moves have no dialog to show errors in, so surface them as toasts. */
+  /**
+   * Drag-and-drop moves have no dialog to show errors in, so surface them as
+   * toasts. Dropping items into a different, shared space makes them visible
+   * to other people, so that asks for confirmation first.
+   */
   const dropMove = useCallback(
-    (ids: string[], targetId: string | null) => {
-      moveNodes(ids, targetId).catch((err) => toast(errorMessage(err), 'error'));
+    (ids: string[], target: Place) => {
+      const dragged = (dragState.items as FsNode[]).filter((n) => ids.includes(n.id));
+      // Items shared with the user (in spaces they are not a member of) can only move within their space.
+      const foreign = dragged.filter((n) => !spaces?.some((s) => s.id === n.spaceId));
+      if (foreign.some((n) => n.spaceId !== target.spaceId)) {
+        toast('Items shared with you cannot be moved to your own spaces. Download them instead.', 'error');
+        return;
+      }
+      const targetSpace = spaces?.find((s) => s.id === target.spaceId);
+      const leavesSpace = dragged.some((n) => n.spaceId !== target.spaceId);
+      if (leavesSpace && targetSpace && targetSpace.kind !== 'personal') {
+        setDialog({ kind: 'confirm-move', ids, target, space: targetSpace });
+        return;
+      }
+      moveNodes(ids, target).catch((err) => toast(errorMessage(err), 'error'));
     },
-    [moveNodes, toast],
+    [moveNodes, toast, spaces],
   );
 
-  const onAction = (action: RowAction, node: FsNode) => {
-    const targets = selected.has(node.id) && selected.size > 1 ? selectedNodes : [node];
-    if (action === 'download') download(targets);
-    if (action === 'rename') setDialog({ kind: 'rename', node });
-    if (action === 'move') setDialog({ kind: 'move', nodes: targets });
-    if (action === 'delete') setDialog({ kind: 'delete', nodes: targets });
+  // ------------------------------------------------------------ browser
+
+  /** What the user can do with listed items; the browser hides what their access doesn't allow. */
+  const actions = useMemo<ItemAction<FsNode>[]>(
+    () => [
+      { id: 'share', label: 'Share', icon: 'share', requires: 'manage', run: ([n]) => setDialog({ kind: 'share', node: n! }) },
+      { id: 'rename', label: 'Rename', icon: 'edit', requires: 'edit', keys: ['F2'], run: ([n]) => setDialog({ kind: 'rename', node: n! }) },
+      { id: 'move', label: 'Move', icon: 'move', requires: 'manage', multi: true, run: (nodes) => setDialog({ kind: 'move', nodes }) },
+      {
+        id: 'delete',
+        label: 'Delete',
+        icon: 'trash',
+        requires: 'edit',
+        multi: true,
+        danger: true,
+        keys: ['Delete', 'Backspace'],
+        run: (nodes) => setDialog({ kind: 'delete', nodes }),
+      },
+    ],
+    [],
+  );
+
+  const scope = useMemo<SearchScope | null>(
+    () =>
+      place && {
+        here: place.folderId ? { parentId: place.folderId } : { spaceId: place.spaceId, parentId: null },
+        all: { parentId: null },
+        allLabel: 'All my spaces',
+      },
+    [place],
+  );
+
+  const crumbRoot: CrumbRoot | null = viaShare
+    ? { name: 'Shared with me', icon: 'share', onClick: () => go('#/shared'), droppable: false }
+    : space
+      ? { name: space.name, icon: SPACE_ICONS[space.kind], onClick: () => navigate({ spaceId: space.id, folderId: null }), droppable: true }
+      : null;
+
+  /** The folder a drop inside the browser targets. */
+  const dropPlace = (t: DropTarget<FsNode>): Place | null => {
+    if (t.kind === 'item') return { spaceId: t.item.spaceId, folderId: t.item.id };
+    if (t.kind === 'crumb') return spaceId ? { spaceId, folderId: t.folderId } : null;
+    return place;
   };
 
-  const open = (node: FsNode) => {
-    if (node.type === 'folder') {
-      navigate(node.id);
-      if (searchMode) setFilters((f) => ({ ...EMPTY_FILTERS, scope: f.scope }));
-    } else {
-      const files = items.filter((n) => n.type === 'file');
-      setViewer({ files, index: Math.max(0, files.findIndex((f) => f.id === node.id)) });
-    }
-  };
-
-  const onSort = (field: SortField) => {
-    if (field === sort) setOrder((o) => (o === 'asc' ? 'desc' : 'asc'));
-    else {
-      setSort(field);
-      setOrder(field === 'updatedAt' || field === 'size' ? 'desc' : 'asc');
-    }
-  };
-
-  // Keyboard shortcuts for the file list.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (dialog || viewer) return;
-      const t = e.target as HTMLElement;
-      if (t.closest('input, textarea, select, [contenteditable]')) return;
-      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedNodes.length) {
-        e.preventDefault();
-        setDialog({ kind: 'delete', nodes: selectedNodes });
-      } else if (e.key === 'F2' && selectedNodes.length === 1) {
-        e.preventDefault();
-        setDialog({ kind: 'rename', node: selectedNodes[0]! });
-      } else if (e.key === 'Enter' && selectedNodes.length === 1) {
-        open(selectedNodes[0]!);
-      } else if (e.key === 'a' && (e.metaKey || e.ctrlKey)) {
-        e.preventDefault();
-        setSelected(new Set(items.map((n) => n.id)));
-      } else if (e.key === 'Escape') {
-        setSelected(new Set());
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  });
-
-  const mainDrop = useDropTarget({ onDropFiles: (p) => startUploads(p, folderId) });
-  const currentName = path.length ? path[path.length - 1]!.name : 'All files';
+  const currentName = path.length ? path[path.length - 1]!.name : (space?.name ?? 'this space');
+  const adminView = route.view === 'admin';
+  const sharedView = route.view === 'shared';
+  const filesView = !adminView && !sharedView;
+  const canAdd = !!place && filesView && canEdit;
 
   return (
     <div className="app">
-      <header className="topbar">
-        <div className="brand">
-          <Icon name="folder" size={20} className="icon-folder" /> File Storage
-        </div>
-        <div className="search">
-          <Icon name="search" />
-          <input
-            type="search"
-            placeholder={filters.scope === 'all' ? 'Search all files' : `Search in ${currentName}`}
-            aria-label="Search"
-            value={filters.text}
-            onChange={(e) => setFilters({ ...filters, text: e.target.value })}
-          />
-        </div>
+      <TopBar
+        subtitle={user.organization.name}
+        search={
+          filesView
+            ? {
+                value: filters.text,
+                onChange: (text) => setFilters({ ...filters, text }),
+                placeholder: filters.scope === 'all' ? 'Search all my spaces' : `Search in ${currentName}`,
+              }
+            : null
+        }
+      >
         <UserMenu />
-      </header>
+      </TopBar>
 
       <div className="layout">
         <aside className="sidebar">
           <div className="sidebar-actions">
-            <button className="btn btn-primary btn-block" onClick={() => fileInput.current?.click()}>
+            <button className="btn btn-primary btn-block" disabled={!canAdd} onClick={() => fileInput.current?.click()}>
               <Icon name="upload" /> Upload files
             </button>
             <div className="btn-row">
-              <button className="btn btn-block" onClick={() => folderInput.current?.click()}>Upload folder</button>
-              <button className="btn btn-block" onClick={() => setDialog({ kind: 'new-folder' })}>
+              <button className="btn btn-block" disabled={!canAdd} onClick={() => folderInput.current?.click()}>Upload folder</button>
+              <button className="btn btn-block" disabled={!canAdd} onClick={() => setDialog({ kind: 'new-folder' })}>
                 <Icon name="plus" /> Folder
               </button>
             </div>
           </div>
-          <FolderTree
-            selectedId={folderId}
-            onSelect={navigate}
-            version={version}
-            expandIds={path.map((p) => p.id)}
-            onDropNodes={dropMove}
-            onDropFiles={startUploads}
-          />
+          {spaces && (
+            <SpaceTrees
+              spaces={spaces}
+              selected={filesView && !viaShare ? place : null}
+              onSelect={navigate}
+              version={version}
+              expandIds={path.map((p) => p.id)}
+              onDropNodes={dropMove}
+              onDropFiles={startUploads}
+            />
+          )}
+          <button className={`sidebar-link ${sharedView || (filesView && viaShare) ? 'selected' : ''}`} onClick={() => go('#/shared')}>
+            <Icon name="share" /> Shared with me
+          </button>
+          {user.role === 'admin' && (
+            <button className={`sidebar-link ${adminView ? 'selected' : ''}`} onClick={() => go('#/admin')}>
+              <Icon name="settings" /> Organization settings
+            </button>
+          )}
         </aside>
 
-        <main className={`main ${mainDrop.isOver ? 'drop-active' : ''}`} {...mainDrop.props}>
-          <div className="main-header">
-            <Breadcrumbs path={path} onNavigate={navigate} onDropNodes={dropMove} onDropFiles={startUploads} />
-            <Filters value={filters} onChange={setFilters} />
-          </div>
-
-          {selected.size > 0 && (
-            <div className="selection-bar">
-              <span>{selected.size} selected</span>
-              <button className="btn btn-small" onClick={() => download(selectedNodes)}>
-                <Icon name="download" /> Download
-              </button>
-              <button className="btn btn-small" onClick={() => setDialog({ kind: 'move', nodes: selectedNodes })}>
-                <Icon name="move" /> Move
-              </button>
-              {selected.size === 1 && (
-                <button className="btn btn-small" onClick={() => setDialog({ kind: 'rename', node: selectedNodes[0]! })}>
-                  <Icon name="edit" /> Rename
-                </button>
-              )}
-              <button className="btn btn-small btn-danger-outline" onClick={() => setDialog({ kind: 'delete', nodes: selectedNodes })}>
-                <Icon name="trash" /> Delete
-              </button>
-              <button className="btn btn-small btn-ghost" onClick={() => setSelected(new Set())}>Clear</button>
-            </div>
-          )}
-
-          <div className="content">
-            {loadError ? (
-              <div className="empty error">
-                <p>Could not load files: {loadError}</p>
-                <button className="btn" onClick={refresh}>Try again</button>
-              </div>
+        {adminView ? (
+          <main className="main">
+            {user.role === 'admin' ? (
+              <OrgAdmin onSpacesChanged={reloadSpaces} />
             ) : (
-              <>
-                <FileTable
-                  items={items}
-                  selected={selected}
-                  onSelectionChange={setSelected}
-                  sort={sort}
-                  order={order}
-                  onSort={onSort}
-                  searchMode={searchMode}
-                  onOpen={open}
-                  onNavigate={(id) => {
-                    navigate(id);
-                    setFilters((f) => ({ ...EMPTY_FILTERS, scope: f.scope }));
-                  }}
-                  onAction={onAction}
-                  onDropNodes={dropMove}
-                  onDropFiles={startUploads}
-                />
-                {!loading && items.length === 0 && (
-                  <div className="empty">
-                    {searchMode ? (
-                      <p>No files match your search.</p>
-                    ) : (
-                      <>
-                        <Icon name="upload" size={36} />
-                        <p>This folder is empty.</p>
-                        <p className="muted">Drag files or folders here, or use “Upload files”.</p>
-                      </>
-                    )}
-                  </div>
-                )}
-                {items.length < total && (
-                  <div className="load-more">
-                    <button className="btn" onClick={loadMore}>Load more ({total - items.length} remaining)</button>
-                  </div>
-                )}
-              </>
+              <div className="empty"><p>Only organization admins can manage the organization.</p></div>
             )}
-          </div>
-          <footer className="statusbar muted">
-            {loading ? 'Loading…' : `${total} item${total === 1 ? '' : 's'}${searchMode ? ' found' : ''}`}
-          </footer>
-          {mainDrop.isOver && <div className="drop-overlay">Drop to upload to “{currentName}”</div>}
-        </main>
+          </main>
+        ) : sharedView ? (
+          <SharedWithMe onOpenFolder={(n) => navigate({ spaceId: n.spaceId, folderId: n.id })} />
+        ) : !scope ? (
+          <main className="main">
+            <div className="empty muted">Loading…</div>
+          </main>
+        ) : (
+          <FileBrowser
+            load={listNodes}
+            scope={scope}
+            filters={filters}
+            onFiltersChange={setFilters}
+            version={version}
+            root={crumbRoot}
+            path={path}
+            // Folder routes are resolved by id, so the space is only informational here.
+            onNavigate={(id) => navigate({ spaceId: place?.spaceId ?? '', folderId: id })}
+            banner={
+              viaShare && (
+                <div className="share-banner" role="note">
+                  <Icon name="share" />
+                  {permission === 'edit'
+                    ? 'Shared with you: you can add, rename and delete things in this folder.'
+                    : 'Shared with you: you can view and download.'}
+                </div>
+              )
+            }
+            actions={actions}
+            onOpenFolder={(n) => navigate({ spaceId: n.spaceId, folderId: n.id })}
+            onOpenLocation={(n) => navigate({ spaceId: n.spaceId, folderId: n.parentId })}
+            locationRoot={(n) => spaceNames[n.spaceId] ?? 'Shared with me'}
+            onDropNodes={(ids, t) => {
+              const p = dropPlace(t);
+              if (p) dropMove(ids, p);
+            }}
+            onDropFiles={
+              canEdit
+                ? (items, t) => {
+                    const p = dropPlace(t);
+                    if (p) startUploads(items, p);
+                  }
+                : undefined
+            }
+            emptyText={folderId ? 'This folder is empty.' : `“${space?.name ?? 'This space'}” is empty.`}
+            emptyHint={canEdit ? 'Drag files or folders here, or use “Upload files”.' : undefined}
+            keyboardDisabled={dialog !== null}
+          />
+        )}
       </div>
 
       <UploadPanel manager={manager} />
@@ -374,7 +381,7 @@ export function App() {
         multiple
         hidden
         onChange={(e) => {
-          if (e.target.files) startUploads({ files: filesFromInput(e.target.files).map((f) => ({ ...f, relativeDir: [] })), emptyDirs: [] }, folderId);
+          if (e.target.files && place) startUploads({ files: filesFromInput(e.target.files).map((f) => ({ ...f, relativeDir: [] })), emptyDirs: [] }, place);
           e.target.value = '';
         }}
       />
@@ -384,28 +391,19 @@ export function App() {
         hidden
         {...{ webkitdirectory: '', directory: '' }}
         onChange={(e) => {
-          if (e.target.files) startUploads({ files: filesFromInput(e.target.files), emptyDirs: [] }, folderId);
+          if (e.target.files && place) startUploads({ files: filesFromInput(e.target.files), emptyDirs: [] }, place);
           e.target.value = '';
         }}
       />
 
-      {viewer && (
-        <FileViewer
-          files={viewer.files}
-          index={viewer.index}
-          onIndexChange={(index) => setViewer((v) => (v ? { ...v, index } : v))}
-          onClose={() => setViewer(null)}
-          onDownload={(node) => download([node])}
-        />
-      )}
-      {dialog?.kind === 'new-folder' && (
+      {dialog?.kind === 'new-folder' && place && (
         <PromptDialog
           title="New folder"
           label="Folder name"
           confirmLabel="Create"
           onClose={() => setDialog(null)}
           onSubmit={async (name) => {
-            await api.createFolder(folderId, name);
+            await api.createFolder(place, name);
             toast(`Created “${name}”`, 'success');
             refresh();
           }}
@@ -424,13 +422,31 @@ export function App() {
           }}
         />
       )}
-      {dialog?.kind === 'move' && (
+      {dialog?.kind === 'move' && spaces && (
         <MoveDialog
           count={dialog.nodes.length}
           movingIds={dialog.nodes.map((n) => n.id)}
-          currentParentId={dialog.nodes.length === 1 ? dialog.nodes[0]!.parentId : searchMode ? null : folderId}
+          spaces={spaces}
+          current={commonPlace(dialog.nodes)}
           onClose={() => setDialog(null)}
           onMove={(target) => moveNodes(dialog.nodes.map((n) => n.id), target)}
+        />
+      )}
+      {dialog?.kind === 'confirm-move' && (
+        <ConfirmDialog
+          title={`Move ${dialog.ids.length === 1 ? 'this item' : `${dialog.ids.length} items`} to “${dialog.space.name}”?`}
+          message={`Everyone with access to “${dialog.space.name}” will be able to see and change ${dialog.ids.length === 1 ? 'it' : 'them'}.`}
+          confirmLabel="Move"
+          onClose={() => setDialog(null)}
+          onConfirm={() => moveNodes(dialog.ids, dialog.target)}
+        />
+      )}
+      {dialog?.kind === 'share' && (
+        <ShareDialog
+          node={dialog.node}
+          space={spaces?.find((s) => s.id === dialog.node.spaceId)}
+          onClose={() => setDialog(null)}
+          onChanged={refresh}
         />
       )}
       {dialog?.kind === 'delete' && (
@@ -447,11 +463,18 @@ export function App() {
           onConfirm={async () => {
             const r = await api.remove(dialog.nodes.map((n) => n.id));
             toast(`Deleted ${r.deleted} item${r.deleted === 1 ? '' : 's'}`, 'success');
-            setSelected(new Set());
             refresh();
           }}
         />
       )}
     </div>
   );
+}
+
+/** The location shared by all `nodes`, or null if they are in different places. */
+function commonPlace(nodes: FsNode[]): Place | null {
+  const first = nodes[0];
+  if (!first) return null;
+  const same = nodes.every((n) => n.spaceId === first.spaceId && n.parentId === first.parentId);
+  return same ? { spaceId: first.spaceId, folderId: first.parentId } : null;
 }

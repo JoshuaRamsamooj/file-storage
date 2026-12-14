@@ -5,6 +5,7 @@ import { categorySql } from '../lib/mime.js';
 
 interface NodeRow {
   id: string;
+  space_id: string;
   parent_id: string | null;
   type: 'folder' | 'file';
   name: string;
@@ -18,6 +19,7 @@ interface NodeRow {
 
 const toRecord = (r: NodeRow): NodeRecord => ({
   id: r.id,
+  spaceId: r.space_id,
   parentId: r.parent_id,
   type: r.type,
   name: r.name,
@@ -39,7 +41,10 @@ const SORT_COLUMNS: Record<SortField, string> = {
 
 const escapeLike = (s: string) => s.replace(/[\\%_]/g, (c) => `\\${c}`);
 
-/** All SQL touching the `nodes` table. No business rules live here. */
+/**
+ * All SQL touching the `nodes` table. No business rules (including access
+ * control) live here: callers pass only spaces the user may access.
+ */
 export class NodeRepository {
   constructor(private readonly db: Db) {}
 
@@ -49,28 +54,47 @@ export class NodeRepository {
   }
 
   /** Case-insensitive lookup matching the uniqueness index. */
-  findChildByName(parentId: string | null, name: string): NodeRecord | null {
+  findChildByName(spaceId: string, parentId: string | null, name: string): NodeRecord | null {
     const row = this.db
-      .prepare(`SELECT * FROM nodes WHERE COALESCE(parent_id, '') = COALESCE(?, '') AND name = ? COLLATE NOCASE`)
-      .get(parentId, name) as NodeRow | undefined;
+      .prepare(
+        `SELECT * FROM nodes WHERE space_id = ? AND COALESCE(parent_id, '') = COALESCE(?, '') AND name = ? COLLATE NOCASE`,
+      )
+      .get(spaceId, parentId, name) as NodeRow | undefined;
     return row ? toRecord(row) : null;
   }
 
   insert(n: NodeRecord): void {
     this.db
       .prepare(
-        `INSERT INTO nodes (id, parent_id, type, name, size, mime_type, blob_key, checksum_sha256, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO nodes (id, space_id, parent_id, type, name, size, mime_type, blob_key, checksum_sha256, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(n.id, n.parentId, n.type, n.name, n.size, n.mimeType, n.blobKey, n.checksumSha256, n.createdAt, n.updatedAt);
+      .run(n.id, n.spaceId, n.parentId, n.type, n.name, n.size, n.mimeType, n.blobKey, n.checksumSha256, n.createdAt, n.updatedAt);
   }
 
   rename(id: string, name: string, now: number): void {
     this.db.prepare('UPDATE nodes SET name = ?, updated_at = ? WHERE id = ?').run(name, now, id);
   }
 
-  setParent(id: string, parentId: string | null, now: number): void {
-    this.db.prepare('UPDATE nodes SET parent_id = ?, updated_at = ? WHERE id = ?').run(parentId, now, id);
+  /**
+   * Re-parents `id`, moving it and its whole subtree into `spaceId`. A single
+   * statement, so the same-space foreign key holds when it is checked.
+   */
+  moveSubtree(id: string, spaceId: string, parentId: string | null, now: number): void {
+    this.db
+      .prepare(
+        `WITH RECURSIVE sub(id) AS (
+           SELECT ?
+           UNION ALL
+           SELECT n.id FROM nodes n JOIN sub ON n.parent_id = sub.id
+         )
+         UPDATE nodes
+            SET space_id = ?,
+                parent_id = CASE WHEN id = ? THEN ? ELSE parent_id END,
+                updated_at = CASE WHEN id = ? THEN ? ELSE updated_at END
+          WHERE id IN (SELECT id FROM sub)`,
+      )
+      .run(id, spaceId, id, parentId, id, now);
   }
 
   replaceContent(
@@ -83,7 +107,10 @@ export class NodeRepository {
       .run(c.size, c.mimeType, c.blobKey, c.checksumSha256, now, id);
   }
 
-  /** Deletes the node; descendants are removed by ON DELETE CASCADE. */
+  /**
+   * Deletes the node; descendants are removed by ON DELETE CASCADE, and a
+   * trigger queues the blobs of every deleted file in blob_gc.
+   */
   delete(id: string): void {
     this.db.prepare('DELETE FROM nodes WHERE id = ?').run(id);
   }
@@ -102,29 +129,18 @@ export class NodeRepository {
       .all(id) as unknown as PathSegment[];
   }
 
-  /** Blob keys of `id` (if a file) and every file beneath it (if a folder). */
-  subtreeBlobKeys(id: string): string[] {
-    const rows = this.db
-      .prepare(
-        `WITH RECURSIVE sub(id) AS (
-           SELECT id FROM nodes WHERE id = ?
-           UNION ALL
-           SELECT n.id FROM nodes n JOIN sub ON n.parent_id = sub.id
-         )
-         SELECT blob_key FROM nodes WHERE id IN (SELECT id FROM sub) AND blob_key IS NOT NULL`,
-      )
-      .all(id) as { blob_key: string }[];
-    return rows.map((r) => r.blob_key);
-  }
-
   isBlobReferenced(blobKey: string): boolean {
     return this.db.prepare('SELECT 1 FROM nodes WHERE blob_key = ? LIMIT 1').get(blobKey) !== undefined;
   }
 
   query(q: NodeQuery): { items: NodeRecord[]; total: number } {
+    if (q.spaceIds.length === 0) return { items: [], total: 0 };
     const params: SQLInputValue[] = [];
     const where: string[] = [];
     let cte = '';
+
+    where.push(`space_id IN (${q.spaceIds.map(() => '?').join(', ')})`);
+    params.push(...q.spaceIds);
 
     if (q.recursive) {
       if (q.parentId !== null) {
@@ -133,10 +149,11 @@ export class NodeRepository {
                  UNION ALL
                  SELECT n.id FROM nodes n JOIN sub ON n.parent_id = sub.id
                ) `;
-        params.push(q.parentId);
+        // The CTE's parameter comes first in the statement.
+        params.unshift(q.parentId);
         where.push('id IN (SELECT id FROM sub)');
       }
-      // Recursive from root = whole tree: no constraint needed.
+      // Recursive from the top of the space(s) = whole tree(s): no further constraint.
     } else if (q.parentId === null) {
       where.push('parent_id IS NULL');
     } else {
@@ -180,10 +197,6 @@ export class NodeRepository {
       .prepare(`${cte}SELECT * FROM nodes ${whereSql} ${orderSql} LIMIT ? OFFSET ?`)
       .all(...params, q.limit, q.offset) as unknown as NodeRow[];
     return { items: rows.map(toRecord), total };
-  }
-
-  enqueueBlobDeletion(blobKey: string, now: number): void {
-    this.db.prepare('INSERT OR IGNORE INTO blob_gc (blob_key, enqueued_at) VALUES (?, ?)').run(blobKey, now);
   }
 
   pendingBlobDeletions(limit: number): string[] {

@@ -5,6 +5,9 @@ import { openDatabase, type Db } from './db/database.js';
 import type { Logger } from './logger.js';
 import { AuthService } from './services/AuthService.js';
 import { NodeService } from './services/NodeService.js';
+import { OrgService } from './services/OrgService.js';
+import { ShareService } from './services/ShareService.js';
+import { SpaceService } from './services/SpaceService.js';
 import { UploadService } from './services/UploadService.js';
 import type { BlobStore } from './storage/BlobStore.js';
 import { LocalBlobStore } from './storage/LocalBlobStore.js';
@@ -18,7 +21,10 @@ export interface Services {
   blobs: BlobStore;
   staging: UploadStaging;
   auth: AuthService;
+  spaces: SpaceService;
+  orgs: OrgService;
   nodes: NodeService;
+  shares: ShareService;
   uploads: UploadService;
   close(): void;
 }
@@ -31,16 +37,19 @@ export async function createServices(config: Config, logger: Logger): Promise<Se
   const staging = new UploadStaging(path.join(config.dataDir, 'staging'));
   await staging.init();
 
-  const auth = new AuthService(db, config, logger);
-  const nodes = new NodeService(db, blobs, logger);
+  const spaces = new SpaceService(db);
+  const orgs = new OrgService(db, spaces, config, logger);
+  const auth = new AuthService(db, orgs, spaces, config, logger);
+  const nodes = new NodeService(db, spaces, blobs, logger);
+  const shares = new ShareService(db, nodes, orgs, logger);
   const uploads = new UploadService(db, nodes, staging, blobs, config, logger);
   const recovered = uploads.recoverInterrupted();
   if (recovered) logger.warn('upload.recovered_interrupted', { count: recovered });
 
-  return { config, logger, db, blobs, staging, auth, nodes, uploads, close: () => db.close() };
+  return { config, logger, db, blobs, staging, auth, spaces, orgs, nodes, shares, uploads, close: () => db.close() };
 }
 
-/** Periodic housekeeping: expire abandoned uploads and sign-in sessions, delete unreferenced blobs. */
+/** Periodic housekeeping: expire abandoned uploads, sign-in sessions and invitations; delete unreferenced blobs. */
 export function startMaintenance(services: Services): () => void {
   let running = false;
   const run = async () => {
@@ -49,6 +58,7 @@ export function startMaintenance(services: Services): () => void {
     try {
       await services.uploads.expireStale();
       services.auth.purgeExpiredSessions();
+      services.orgs.purgeExpiredInvitations();
       while ((await services.nodes.drainBlobDeletions()) > 0) {
         /* keep draining */
       }
