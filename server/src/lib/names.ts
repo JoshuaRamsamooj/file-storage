@@ -26,3 +26,18 @@ export function numberedName(name: string, n: number): string {
   if (dot <= 0) return `${name} (${n})`;
   return `${name.slice(0, dot)} (${n})${name.slice(dot)}`;
 }
+
+/**
+ * Normalizes and validates a display label (organization, group or unit
+ * name, job title). Throws 400 naming `what` on invalid input.
+ */
+export function normalizeLabel(raw: string, what: string, max: number): string {
+  const name = raw.normalize('NFC').trim();
+  if (!name) throw badRequest(`${what} must not be empty`);
+  if (name.length > max) throw badRequest(`${what} must be at most ${max} characters`);
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(name)) throw badRequest(`${what} contains invalid characters`);
+  return name;
+}
+
+export const isUniqueViolation = (err: unknown) => err instanceof Error && /UNIQUE constraint failed/.test(err.message);

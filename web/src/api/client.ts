@@ -8,8 +8,22 @@ import type {
   ListParams,
   ListResult,
   Member,
+  MemberListItem,
+  Page,
+  PageQuery,
   Organization,
   OrgRole,
+  ChartQuery,
+  ChartSlice,
+  PeopleQuery,
+  PersonSummary,
+  UnitDetail,
+  UnitTree,
+  OrgUnit,
+  Person,
+  PersonDetail,
+  PositionInput,
+  UnitInput,
   PathSegment,
   Permission,
   Place,
@@ -25,6 +39,12 @@ import type {
   UploadSession,
   User,
 } from './types';
+
+/** Query string from defined values ("?a=1&b=x"), or "" if there are none. */
+function qs(params: object): string {
+  const entries = Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== '' && v !== false);
+  return entries.length ? `?${new URLSearchParams(entries.map(([k, v]) => [k, String(v)])).toString()}` : '';
+}
 
 /** Body fields addressing a folder, or the top level of a space. */
 const placeBody = (p: Place) => (p.folderId ? { parentId: p.folderId } : { spaceId: p.spaceId, parentId: null });
@@ -219,8 +239,9 @@ export class ApiClient implements ContentSource {
     return this.request('PATCH', '/org', { sharing });
   }
 
-  members(signal?: AbortSignal): Promise<{ items: Member[] }> {
-    return this.request('GET', '/org/members', undefined, signal);
+  /** Members by name, paged and searchable. */
+  members(query: PageQuery = {}, signal?: AbortSignal): Promise<Page<MemberListItem>> {
+    return this.request('GET', `/org/members${qs(query)}`, undefined, signal);
   }
 
   setMemberRole(userId: string, role: OrgRole): Promise<Member> {
@@ -265,6 +286,59 @@ export class ApiClient implements ContentSource {
 
   removeGroupMember(groupId: string, userId: string): Promise<Group> {
     return this.request('DELETE', `/org/groups/${groupId}/members/${userId}`);
+  }
+
+  groupMembers(groupId: string, query: PageQuery = {}, signal?: AbortSignal): Promise<Page<{ id: string; name: string; email: string }>> {
+    return this.request('GET', `/org/groups/${groupId}/members${qs(query)}`, undefined, signal);
+  }
+
+  // ---------------------------------------------------------------- organization structure
+
+  /** The unit tree with member counts. */
+  units(signal?: AbortSignal): Promise<UnitTree> {
+    return this.request('GET', '/org/units', undefined, signal);
+  }
+
+  unit(id: string, signal?: AbortSignal): Promise<UnitDetail> {
+    return this.request('GET', `/org/units/${id}`, undefined, signal);
+  }
+
+  /** Search and filter people, one page at a time. */
+  people(query: PeopleQuery = {}, signal?: AbortSignal): Promise<Page<PersonSummary>> {
+    const { forManagerOf, ...rest } = query;
+    return this.request('GET', `/org/people${qs({ ...rest, forManagerOf: forManagerOf?.join(',') })}`, undefined, signal);
+  }
+
+  /** A bounded slice of the reporting lines for the org chart. */
+  chart(query: ChartQuery = {}, signal?: AbortSignal): Promise<ChartSlice> {
+    return this.request('GET', `/org/chart${qs(query)}`, undefined, signal);
+  }
+
+  createUnit(input: UnitInput & { name: string }): Promise<OrgUnit> {
+    return this.request('POST', '/org/units', input);
+  }
+
+  /** Rename, describe, move (with everything below it) or change the lead. */
+  updateUnit(id: string, input: UnitInput): Promise<OrgUnit> {
+    return this.request('PATCH', `/org/units/${id}`, input);
+  }
+
+  /** Its sub-units and members move up to its parent. */
+  deleteUnit(id: string): Promise<void> {
+    return this.request('DELETE', `/org/units/${id}`);
+  }
+
+  person(id: string, signal?: AbortSignal): Promise<PersonDetail> {
+    return this.request('GET', `/org/people/${id}`, undefined, signal);
+  }
+
+  updatePosition(id: string, input: PositionInput): Promise<PersonSummary> {
+    return this.request('PATCH', `/org/people/${id}`, input);
+  }
+
+  /** All or nothing. */
+  assignPeople(userIds: string[], input: Omit<PositionInput, 'title'>): Promise<{ items: Person[] }> {
+    return this.request('POST', '/org/people/assign', { userIds, ...input });
   }
 
   // ---------------------------------------------------------------- sharing

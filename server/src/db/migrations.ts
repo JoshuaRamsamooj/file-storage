@@ -122,6 +122,67 @@ const MIGRATIONS: Migration[] = [
     expires_at INTEGER
   );
   `,
+  /* 5: organization structure (units, reporting lines, job titles) */ `
+  -- A tree of organizational units (divisions, departments, teams) per
+  -- organization. The composite self-reference keeps a unit's parent in the
+  -- same organization. It has no ON DELETE action on purpose: the service
+  -- moves sub-units up before deleting a unit, so nothing is lost silently.
+  CREATE TABLE org_units (
+    id           TEXT PRIMARY KEY,
+    org_id       TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    parent_id    TEXT,
+    name         TEXT NOT NULL,
+    description  TEXT NOT NULL DEFAULT '',
+    lead_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+    created_at   INTEGER NOT NULL,
+    updated_at   INTEGER NOT NULL,
+    UNIQUE (id, org_id),
+    FOREIGN KEY (parent_id, org_id) REFERENCES org_units(id, org_id),
+    CHECK (parent_id IS NULL OR parent_id <> id)
+  );
+  -- Names are unique among siblings, case-insensitively.
+  CREATE UNIQUE INDEX org_units_sibling_name ON org_units (org_id, COALESCE(parent_id, ''), name COLLATE NOCASE);
+  CREATE INDEX org_units_parent ON org_units (parent_id);
+  CREATE INDEX org_units_lead ON org_units (lead_user_id) WHERE lead_user_id IS NOT NULL;
+
+  -- Each member's place in the structure. All optional: existing members start unassigned.
+  ALTER TABLE users ADD COLUMN title TEXT;
+  ALTER TABLE users ADD COLUMN unit_id TEXT REFERENCES org_units(id) ON DELETE SET NULL;
+  ALTER TABLE users ADD COLUMN manager_id TEXT REFERENCES users(id) ON DELETE SET NULL;
+  CREATE INDEX users_unit ON users (unit_id) WHERE unit_id IS NOT NULL;
+  CREATE INDEX users_manager ON users (manager_id) WHERE manager_id IS NOT NULL;
+
+  -- Tenant isolation for the references above (SQLite cannot add composite
+  -- foreign keys to an existing table, and ON DELETE SET NULL on a composite
+  -- key would also null org_id). Cycles need recursive queries, which SQLite
+  -- does not allow in triggers, so OrgStructureService checks those.
+  CREATE TRIGGER users_structure_insert BEFORE INSERT ON users
+    WHEN (NEW.unit_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM org_units WHERE id = NEW.unit_id AND org_id = NEW.org_id))
+      OR (NEW.manager_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM users WHERE id = NEW.manager_id AND org_id = NEW.org_id))
+  BEGIN
+    SELECT RAISE(ABORT, 'org structure: unit and manager must belong to the same organization');
+  END;
+  CREATE TRIGGER users_structure_update BEFORE UPDATE OF unit_id, manager_id, org_id ON users
+    WHEN NEW.manager_id = NEW.id
+      OR (NEW.unit_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM org_units WHERE id = NEW.unit_id AND org_id = NEW.org_id))
+      OR (NEW.manager_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM users WHERE id = NEW.manager_id AND org_id = NEW.org_id))
+  BEGIN
+    SELECT RAISE(ABORT, 'org structure: a member cannot manage themselves, and unit and manager must belong to the same organization');
+  END;
+  CREATE TRIGGER org_units_lead_insert BEFORE INSERT ON org_units
+    WHEN NEW.lead_user_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM users WHERE id = NEW.lead_user_id AND org_id = NEW.org_id)
+  BEGIN
+    SELECT RAISE(ABORT, 'org structure: a unit lead must belong to the same organization');
+  END;
+  CREATE TRIGGER org_units_lead_update BEFORE UPDATE OF lead_user_id, org_id ON org_units
+    WHEN NEW.lead_user_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM users WHERE id = NEW.lead_user_id AND org_id = NEW.org_id)
+  BEGIN
+    SELECT RAISE(ABORT, 'org structure: a unit lead must belong to the same organization');
+  END;
+  `,
+  /* 6: people lists are paged by name; this index serves the sort (and deep pages) without sorting the whole organization */ `
+  CREATE INDEX users_org_name ON users (org_id, name COLLATE NOCASE, email, id);
+  `,
 ];
 
 /**

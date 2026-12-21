@@ -4,6 +4,9 @@ import { transaction, type Db } from '../db/database.js';
 import type { OrgRole, Principal } from '../domain.js';
 import { AppError, badRequest, conflict, notFound } from '../errors.js';
 import type { Logger } from '../logger.js';
+import { isUniqueViolation, normalizeLabel } from '../lib/names.js';
+import { containsPattern, likeAny } from '../lib/sql.js';
+import type { OrgStructureService } from './OrgStructureService.js';
 import type { SpaceService } from './SpaceService.js';
 
 /** What members may share beyond the organization. Checked on every access, not only when sharing. */
@@ -29,6 +32,11 @@ export interface MemberDto {
   createdAt: string;
 }
 
+/** A member as listed on the Members tab, with the groups they belong to. */
+export interface MemberListItemDto extends MemberDto {
+  groups: { id: string; name: string }[];
+}
+
 export interface InvitationDto {
   id: string;
   email: string;
@@ -43,9 +51,14 @@ export interface GroupDto {
   name: string;
   /** The group's shared space. */
   spaceId: string;
-  memberIds: string[];
+  memberCount: number;
+  /** The first few members (by when they were added); page through the rest with listGroupMembers. */
+  preview: { id: string; name: string }[];
   createdAt: string;
 }
+
+/** Members shown on a group card; the full list is paged. */
+const GROUP_PREVIEW = 8;
 
 /** A valid (unexpired) invitation, resolved from its token. */
 export interface PendingInvitation {
@@ -64,16 +77,6 @@ const iso = (ms: number) => new Date(ms).toISOString();
 const MAX_ORG_NAME = 100;
 const MAX_GROUP_NAME = 100;
 
-function normalizeLabel(raw: string, what: string, max: number): string {
-  const name = raw.normalize('NFC').trim();
-  if (!name) throw badRequest(`${what} must not be empty`);
-  if (name.length > max) throw badRequest(`${what} must be at most ${max} characters`);
-  // eslint-disable-next-line no-control-regex
-  if (/[\u0000-\u001f\u007f]/.test(name)) throw badRequest(`${what} contains invalid characters`);
-  return name;
-}
-
-const isUniqueViolation = (err: unknown) => err instanceof Error && /UNIQUE constraint failed/.test(err.message);
 
 const forbidden = () => new AppError(403, 'FORBIDDEN', 'Only organization admins can do this');
 
@@ -87,6 +90,7 @@ export class OrgService {
   constructor(
     private readonly db: Db,
     private readonly spaces: SpaceService,
+    private readonly structure: OrgStructureService,
     private readonly config: Config,
     private readonly logger: Logger,
     private readonly now: () => number = Date.now,
@@ -141,12 +145,48 @@ export class OrgService {
 
   // ------------------------------------------------------------ members
 
-  listMembers(actor: Principal): MemberDto[] {
+  /** Members by name, one page at a time, optionally filtered by name or email. */
+  listMembers(
+    actor: Principal,
+    query: { q?: string; limit: number; offset: number } = { limit: 100, offset: 0 },
+  ): { items: MemberListItemDto[]; total: number } {
     this.requireAdmin(actor);
-    const rows = this.db
-      .prepare('SELECT id, email, name, role, created_at FROM users WHERE org_id = ? ORDER BY name COLLATE NOCASE, email')
-      .all(actor.orgId) as { id: string; email: string; name: string; role: OrgRole; created_at: number }[];
-    return rows.map((r) => ({ id: r.id, email: r.email, name: r.name, role: r.role, createdAt: iso(r.created_at) }));
+    const where = ['org_id = ?'];
+    const params: (string | number)[] = [actor.orgId];
+    if (query.q) {
+      const like = containsPattern(query.q);
+      where.push(likeAny(['name', 'email']));
+      params.push(like, like);
+    }
+    const clause = where.join(' AND ');
+    return transaction(this.db, () => {
+      const { c: total } = this.db.prepare(`SELECT COUNT(*) AS c FROM users WHERE ${clause}`).get(...params) as { c: number };
+      const rows = this.db
+        .prepare(`SELECT id, email, name, role, created_at FROM users WHERE ${clause} ORDER BY name COLLATE NOCASE, email, id LIMIT ? OFFSET ?`)
+        .all(...params, query.limit, query.offset) as { id: string; email: string; name: string; role: OrgRole; created_at: number }[];
+      const groups = new Map<string, { id: string; name: string }[]>();
+      if (rows.length) {
+        for (const g of this.db
+          .prepare(
+            `SELECT m.user_id, g.id, g.name FROM group_members m JOIN user_groups g ON g.id = m.group_id
+              WHERE m.org_id = ? AND m.user_id IN (${rows.map(() => '?').join(',')}) ORDER BY g.name COLLATE NOCASE`,
+          )
+          .all(actor.orgId, ...rows.map((r) => r.id)) as { user_id: string; id: string; name: string }[]) {
+          groups.set(g.user_id, [...(groups.get(g.user_id) ?? []), { id: g.id, name: g.name }]);
+        }
+      }
+      return {
+        total,
+        items: rows.map((r) => ({
+          id: r.id,
+          email: r.email,
+          name: r.name,
+          role: r.role,
+          createdAt: iso(r.created_at),
+          groups: groups.get(r.id) ?? [],
+        })),
+      };
+    });
   }
 
   setMemberRole(actor: Principal, userId: string, role: OrgRole): MemberDto {
@@ -164,6 +204,8 @@ export class OrgService {
    * Removes a user from the organization. Their account, sessions, pending
    * uploads and personal space are deleted; files they put in shared spaces
    * stay. Blobs of deleted files are queued for deletion by a database trigger.
+   * Their direct reports move to their own manager, and units they lead are
+   * left without a lead.
    */
   removeMember(actor: Principal, userId: string): void {
     this.requireAdmin(actor);
@@ -171,6 +213,7 @@ export class OrgService {
     transaction(this.db, () => {
       const member = this.requireMember(actor.orgId, userId);
       if (member.role === 'admin') this.assertNotLastAdmin(actor.orgId);
+      this.structure.detachMemberInTransaction(actor.orgId, userId);
       this.db.prepare('DELETE FROM users WHERE id = ? AND org_id = ?').run(userId, actor.orgId);
     });
     this.logger.info('org.member_removed', { orgId: actor.orgId, userId, by: actor.id });
@@ -295,17 +338,24 @@ export class OrgService {
           ORDER BY g.name COLLATE NOCASE`,
       )
       .all(actor.orgId) as { id: string; name: string; created_at: number; space_id: string }[];
-    const members = new Map<string, string[]>();
-    for (const m of this.db
-      .prepare('SELECT group_id, user_id FROM group_members WHERE org_id = ? ORDER BY added_at')
-      .all(actor.orgId) as { group_id: string; user_id: string }[]) {
-      members.set(m.group_id, [...(members.get(m.group_id) ?? []), m.user_id]);
-    }
+    const counts = new Map(
+      (
+        this.db.prepare('SELECT group_id, COUNT(*) AS c FROM group_members WHERE org_id = ? GROUP BY group_id').all(actor.orgId) as {
+          group_id: string;
+          c: number;
+        }[]
+      ).map((r) => [r.group_id, r.c]),
+    );
+    const previewOf = this.db.prepare(
+      `SELECT u.id, u.name FROM group_members m JOIN users u ON u.id = m.user_id
+        WHERE m.group_id = ? ORDER BY m.added_at, u.id LIMIT ${GROUP_PREVIEW}`,
+    );
     return groups.map((g) => ({
       id: g.id,
       name: g.name,
       spaceId: g.space_id,
-      memberIds: members.get(g.id) ?? [],
+      memberCount: counts.get(g.id) ?? 0,
+      preview: previewOf.all(g.id) as { id: string; name: string }[],
       createdAt: iso(g.created_at),
     }));
   }
@@ -364,6 +414,29 @@ export class OrgService {
       .prepare('DELETE FROM group_members WHERE group_id = ? AND user_id = ? AND org_id = ?')
       .run(groupId, userId, actor.orgId);
     return this.getGroup(actor, groupId);
+  }
+
+  /** A group's members by name, one page at a time, optionally filtered by name or email. */
+  listGroupMembers(
+    actor: Principal,
+    groupId: string,
+    query: { q?: string; limit: number; offset: number },
+  ): { items: { id: string; name: string; email: string }[]; total: number } {
+    this.requireAdmin(actor);
+    this.requireGroup(actor.orgId, groupId);
+    const where = ['m.group_id = ?', 'm.org_id = ?'];
+    const params: (string | number)[] = [groupId, actor.orgId];
+    if (query.q) {
+      const like = containsPattern(query.q);
+      where.push(likeAny(['u.name', 'u.email']));
+      params.push(like, like);
+    }
+    const from = `FROM group_members m JOIN users u ON u.id = m.user_id WHERE ${where.join(' AND ')}`;
+    const { c: total } = this.db.prepare(`SELECT COUNT(*) AS c ${from}`).get(...params) as { c: number };
+    const items = this.db
+      .prepare(`SELECT u.id, u.name, u.email ${from} ORDER BY u.name COLLATE NOCASE, u.email LIMIT ? OFFSET ?`)
+      .all(...params, query.limit, query.offset) as { id: string; name: string; email: string }[];
+    return { items, total };
   }
 
   // ------------------------------------------------------------ helpers

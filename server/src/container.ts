@@ -6,6 +6,7 @@ import type { Logger } from './logger.js';
 import { AuthService } from './services/AuthService.js';
 import { NodeService } from './services/NodeService.js';
 import { OrgService } from './services/OrgService.js';
+import { OrgStructureService } from './services/OrgStructureService.js';
 import { ShareService } from './services/ShareService.js';
 import { SpaceService } from './services/SpaceService.js';
 import { UploadService } from './services/UploadService.js';
@@ -23,6 +24,7 @@ export interface Services {
   auth: AuthService;
   spaces: SpaceService;
   orgs: OrgService;
+  structure: OrgStructureService;
   nodes: NodeService;
   shares: ShareService;
   uploads: UploadService;
@@ -38,7 +40,8 @@ export async function createServices(config: Config, logger: Logger): Promise<Se
   await staging.init();
 
   const spaces = new SpaceService(db);
-  const orgs = new OrgService(db, spaces, config, logger);
+  const structure = new OrgStructureService(db, logger);
+  const orgs = new OrgService(db, spaces, structure, config, logger);
   const auth = new AuthService(db, orgs, spaces, config, logger);
   const nodes = new NodeService(db, spaces, blobs, logger);
   const shares = new ShareService(db, nodes, orgs, logger);
@@ -46,7 +49,7 @@ export async function createServices(config: Config, logger: Logger): Promise<Se
   const recovered = uploads.recoverInterrupted();
   if (recovered) logger.warn('upload.recovered_interrupted', { count: recovered });
 
-  return { config, logger, db, blobs, staging, auth, spaces, orgs, nodes, shares, uploads, close: () => db.close() };
+  return { config, logger, db, blobs, staging, auth, spaces, orgs, structure, nodes, shares, uploads, close: () => db.close() };
 }
 
 /** Periodic housekeeping: expire abandoned uploads, sign-in sessions and invitations; delete unreferenced blobs. */

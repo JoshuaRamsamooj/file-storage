@@ -168,8 +168,135 @@ export interface Group {
   id: string;
   name: string;
   spaceId: string;
-  memberIds: string[];
+  memberCount: number;
+  /** The first few members (by when they were added); page through the rest with groupMembers(). */
+  preview: { id: string; name: string }[];
   createdAt: string;
+}
+
+/** A member as listed on the Members tab. */
+export interface MemberListItem extends Member {
+  groups: { id: string; name: string }[];
+}
+
+/** One page of a longer list. */
+export interface Page<T> {
+  items: T[];
+  total: number;
+}
+
+export interface PageQuery {
+  q?: string;
+  limit?: number;
+  offset?: number;
+}
+
+// ------------------------------------------------------------ organization structure
+
+/** An organizational unit (division, department, team...). */
+export interface OrgUnit {
+  id: string;
+  /** null = top level. */
+  parentId: string | null;
+  name: string;
+  description: string;
+  /** The member who heads the unit; they need not be assigned to it. */
+  leadId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** A member's place in the organization structure. */
+export interface Person {
+  id: string;
+  name: string;
+  email: string;
+  title: string | null;
+  unitId: string | null;
+  managerId: string | null;
+}
+
+/** A person with the size of their team, as returned by every people endpoint. */
+export interface PersonSummary extends Person {
+  directReports: number;
+  totalReports: number;
+  /** Only when searching with `forManagerOf`: false if they can't be the manager (it would create a loop). */
+  canManage?: boolean;
+  /** Only in people search results. */
+  managerName?: string | null;
+}
+
+/** A unit as drawn in the unit tree. */
+export interface UnitNode {
+  id: string;
+  parentId: string | null;
+  name: string;
+  leadId: string | null;
+  memberCount: number;
+  /** Including everyone in sub-units. */
+  totalMembers: number;
+}
+
+export interface UnitTree {
+  items: UnitNode[];
+  stats: { people: number; unassigned: number };
+}
+
+export interface UnitDetail extends OrgUnit {
+  lead: PersonSummary | null;
+  path: { id: string; name: string }[];
+  memberCount: number;
+  totalMembers: number;
+}
+
+export interface PeopleQuery extends PageQuery {
+  unitId?: string;
+  includeSubunits?: boolean;
+  unassigned?: boolean;
+  managerId?: string;
+  /** Up to 50 ids: results get `canManage` for managing all of them. */
+  forManagerOf?: string[];
+}
+
+export interface PersonDetail {
+  person: PersonSummary;
+  unitPath: { id: string; name: string }[];
+  /** Nearest first. */
+  managers: PersonSummary[];
+  /** The first 50 by name; `person.directReports` has the count. */
+  directReports: PersonSummary[];
+  leads: { id: string; name: string }[];
+}
+
+export interface ChartQuery {
+  rootId?: string;
+  depth?: number;
+  reveal?: string;
+  limit?: number;
+}
+
+/** A bounded slice of the reporting lines. */
+export interface ChartSlice {
+  roots: string[];
+  nodes: PersonSummary[];
+  truncated: boolean;
+  loose: Page<PersonSummary> | null;
+  stats: { people: number; managers: number };
+}
+
+/** Omitted fields stay unchanged; null clears. */
+export interface UnitInput {
+  name?: string;
+  description?: string;
+  parentId?: string | null;
+  leadId?: string | null;
+}
+
+/** Omitted fields stay unchanged; null clears. */
+export interface PositionInput {
+  title?: string | null;
+  unitId?: string | null;
+  managerId?: string | null;
 }
 
 // ------------------------------------------------------------ sharing

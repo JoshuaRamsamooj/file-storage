@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { api } from '../../api/client';
 import { errorMessage } from '../../api/errors';
-import type { Group, Invitation, Member, OrgRole } from '../../api/types';
+import type { Group, Invitation, Member, MemberListItem, OrgRole } from '../../api/types';
+import { useDebounced } from '../../hooks/useDebounced';
 import { formatDate } from '../../lib/format';
 import { useAuth, useCurrentUser } from '../auth/AuthProvider';
 import { CopyButton } from '../CopyButton';
 import { Icon } from '../Icon';
-import { ConfirmDialog, PromptDialog } from '../Modal';
+import { ConfirmDialog, Modal, PromptDialog } from '../Modal';
 import { useToast } from '../Toasts';
+import { PersonPicker, plural, usePagedList } from './orgShared';
 
 type Dialog =
   | { kind: 'remove-member'; member: Member }
@@ -15,7 +17,11 @@ type Dialog =
   | { kind: 'rename-group'; group: Group }
   | { kind: 'new-group' }
   | { kind: 'rename-org' }
+  | { kind: 'group-members'; group: Group }
   | null;
+
+/** Members fetched per page. */
+const PAGE = 100;
 
 const inviteLink = (token: string) => `${window.location.origin}${window.location.pathname}#/invite/${token}`;
 
@@ -27,21 +33,25 @@ export function OrgAdmin({ onSpacesChanged }: { onSpacesChanged: () => void }) {
   const toast = useToast();
   const me = useCurrentUser();
   const { refreshUser } = useAuth();
-  const [members, setMembers] = useState<Member[] | null>(null);
   const [invitations, setInvitations] = useState<Invitation[]>([]);
-  const [groups, setGroups] = useState<Group[]>([]);
+  const [groups, setGroups] = useState<Group[] | null>(null);
+  const [query, setQuery] = useState('');
+  const q = useDebounced(query.trim(), 250);
   const [error, setError] = useState<string | null>(null);
   const [dialog, setDialog] = useState<Dialog>(null);
   const [version, setVersion] = useState(0);
   /** The latest invite link; it cannot be retrieved again, so it stays until dismissed. */
   const [lastInvite, setLastInvite] = useState<{ token: string; email: string } | null>(null);
   const reload = useCallback(() => setVersion((v) => v + 1), []);
+  // Members are searched and paged on the server, so this works for any organization size.
+  const members = usePagedList<MemberListItem>(JSON.stringify({ q, version }), (offset, signal) =>
+    api.members({ q, limit: PAGE, offset }, signal),
+  );
 
   useEffect(() => {
     const ctl = new AbortController();
-    Promise.all([api.members(ctl.signal), api.invitations(ctl.signal), api.groups(ctl.signal)])
-      .then(([m, i, g]) => {
-        setMembers(m.items);
+    Promise.all([api.invitations(ctl.signal), api.groups(ctl.signal)])
+      .then(([i, g]) => {
         setInvitations(i.items);
         setGroups(g.items);
         setError(null);
@@ -78,9 +88,7 @@ export function OrgAdmin({ onSpacesChanged }: { onSpacesChanged: () => void }) {
       </div>
     );
   }
-  if (!members) return <div className="empty muted">Loading…</div>;
-
-  const nameOf = (id: string) => members.find((m) => m.id === id)?.name ?? 'Unknown';
+  if (!groups) return <div className="empty muted">Loading…</div>;
 
   return (
     <div className="content admin">
@@ -88,7 +96,8 @@ export function OrgAdmin({ onSpacesChanged }: { onSpacesChanged: () => void }) {
         <div>
           <h1>{me.organization.name}</h1>
           <p className="muted">
-            {members.length} member{members.length === 1 ? '' : 's'} · {groups.length} group{groups.length === 1 ? '' : 's'}
+            {members.items ? (q ? plural(members.total, 'match', 'matches') : plural(members.total, 'member')) : '…'} ·{' '}
+            {plural(groups.length, 'group')}
           </p>
         </div>
         <button className="btn btn-small" onClick={() => setDialog({ kind: 'rename-org' })}>
@@ -105,6 +114,15 @@ export function OrgAdmin({ onSpacesChanged }: { onSpacesChanged: () => void }) {
           }}
         />
         {lastInvite && <LastInvite {...lastInvite} onDismiss={() => setLastInvite(null)} />}
+        <input
+          type="search"
+          className="org-filter admin-member-search"
+          placeholder="Search members by name or email"
+          aria-label="Search members"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+        />
+        {members.error && !members.items && <p className="form-error">Could not load members: {members.error}</p>}
         <table className="admin-table">
           <thead>
             <tr>
@@ -116,7 +134,7 @@ export function OrgAdmin({ onSpacesChanged }: { onSpacesChanged: () => void }) {
             </tr>
           </thead>
           <tbody>
-            {members.map((m) => (
+            {(members.items ?? []).map((m) => (
               <tr key={m.id}>
                 <td>
                   {m.name} {m.id === me.id && <span className="badge">You</span>}
@@ -128,9 +146,7 @@ export function OrgAdmin({ onSpacesChanged }: { onSpacesChanged: () => void }) {
                     <option value="admin">Admin</option>
                   </select>
                 </td>
-                <td className="muted">
-                  {groups.filter((g) => g.memberIds.includes(m.id)).map((g) => g.name).join(', ') || '—'}
-                </td>
+                <td className="muted">{m.groups.map((g) => g.name).join(', ') || '—'}</td>
                 <td className="admin-actions">
                   {m.id !== me.id && (
                     <button className="btn btn-small btn-danger-outline" onClick={() => setDialog({ kind: 'remove-member', member: m })}>
@@ -140,7 +156,8 @@ export function OrgAdmin({ onSpacesChanged }: { onSpacesChanged: () => void }) {
                 </td>
               </tr>
             ))}
-            {invitations.map((i) => (
+            {!q &&
+              invitations.map((i) => (
               <tr key={i.id} className="pending">
                 <td className="muted">Invited</td>
                 <td className="muted">{i.email}</td>
@@ -157,6 +174,17 @@ export function OrgAdmin({ onSpacesChanged }: { onSpacesChanged: () => void }) {
             ))}
           </tbody>
         </table>
+        {members.items && members.total > members.items.length && (
+          <div className="org-more">
+            <span className="muted">
+              Showing {members.items.length.toLocaleString()} of {members.total.toLocaleString()}
+            </span>
+            <button className="btn btn-small" disabled={members.loading} onClick={members.loadMore}>
+              {members.loading ? 'Loading…' : 'Show more'}
+            </button>
+          </div>
+        )}
+        {members.items && members.items.length === 0 && q && <p className="muted">Nobody matches “{q}”.</p>}
       </section>
 
       <section className="admin-section" aria-labelledby="groups-title">
@@ -173,20 +201,13 @@ export function OrgAdmin({ onSpacesChanged }: { onSpacesChanged: () => void }) {
             <GroupCard
               key={g.id}
               group={g}
-              members={members}
-              nameOf={nameOf}
-              onAdd={(userId) =>
-                act(async () => {
-                  await api.addGroupMember(g.id, userId);
-                  if (userId === me.id) onSpacesChanged();
-                })
-              }
               onRemove={(userId) =>
                 act(async () => {
                   await api.removeGroupMember(g.id, userId);
                   if (userId === me.id) onSpacesChanged();
                 })
               }
+              onManage={() => setDialog({ kind: 'group-members', group: g })}
               onRename={() => setDialog({ kind: 'rename-group', group: g })}
               onDelete={() => setDialog({ kind: 'delete-group', group: g })}
             />
@@ -229,7 +250,7 @@ export function OrgAdmin({ onSpacesChanged }: { onSpacesChanged: () => void }) {
       {dialog?.kind === 'remove-member' && (
         <ConfirmDialog
           title={`Remove ${dialog.member.name}?`}
-          message="They will be signed out and lose access immediately. Their personal files are deleted, along with any links and shares of them. Files they added to shared spaces are kept. This cannot be undone."
+          message="They will be signed out and lose access immediately. Their personal files are deleted, along with any links and shares of them. Files they added to shared spaces are kept. Anyone who reports to them will report to their manager instead. This cannot be undone."
           confirmLabel="Remove"
           danger
           onClose={() => setDialog(null)}
@@ -279,6 +300,16 @@ export function OrgAdmin({ onSpacesChanged }: { onSpacesChanged: () => void }) {
             await api.renameGroup(dialog.group.id, name);
             reload();
             onSpacesChanged();
+          }}
+        />
+      )}
+      {dialog?.kind === 'group-members' && (
+        <GroupMembersDialog
+          group={dialog.group}
+          onClose={() => setDialog(null)}
+          onChanged={(userId) => {
+            reload();
+            if (userId === me.id) onSpacesChanged();
           }}
         />
       )}
@@ -377,28 +408,24 @@ function InviteForm({ onInvited }: { onInvited: (token: string, email: string) =
 
 function GroupCard({
   group,
-  members,
-  nameOf,
-  onAdd,
   onRemove,
+  onManage,
   onRename,
   onDelete,
 }: {
   group: Group;
-  members: Member[];
-  nameOf: (id: string) => string;
-  onAdd: (userId: string) => void;
   onRemove: (userId: string) => void;
+  onManage: () => void;
   onRename: () => void;
   onDelete: () => void;
 }) {
-  const candidates = members.filter((m) => !group.memberIds.includes(m.id));
+  const more = group.memberCount - group.preview.length;
   return (
     <div className="group-card">
       <div className="group-card-header">
         <Icon name="users" className="icon-space" />
         <strong>{group.name}</strong>
-        <span className="muted">{group.memberIds.length} member{group.memberIds.length === 1 ? '' : 's'}</span>
+        <span className="muted">{plural(group.memberCount, 'member')}</span>
         <span className="group-card-actions">
           <button className="icon-btn" title="Rename" aria-label={`Rename ${group.name}`} onClick={onRename}>
             <Icon name="edit" />
@@ -409,31 +436,92 @@ function GroupCard({
         </span>
       </div>
       <ul className="chips">
-        {group.memberIds.map((id) => (
-          <li key={id} className="chip">
-            {nameOf(id)}
-            <button className="chip-remove" aria-label={`Remove ${nameOf(id)} from ${group.name}`} onClick={() => onRemove(id)}>
+        {group.preview.map((m) => (
+          <li key={m.id} className="chip">
+            {m.name}
+            <button className="chip-remove" aria-label={`Remove ${m.name} from ${group.name}`} onClick={() => onRemove(m.id)}>
               <Icon name="close" size={12} />
             </button>
           </li>
         ))}
-        {candidates.length > 0 && (
+        {more > 0 && (
           <li>
-            <select
-              aria-label={`Add a member to ${group.name}`}
-              value=""
-              onChange={(e) => e.target.value && onAdd(e.target.value)}
-            >
-              <option value="">+ Add member…</option>
-              {candidates.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.name} ({m.email})
-                </option>
-              ))}
-            </select>
+            <button className="chip chip-link" onClick={onManage}>
+              +{more.toLocaleString()} more
+            </button>
           </li>
         )}
+        <li>
+          <button className="btn btn-small" onClick={onManage}>
+            <Icon name="plus" /> {group.memberCount ? 'Manage members' : 'Add members'}
+          </button>
+        </li>
       </ul>
     </div>
+  );
+}
+
+/** A group's members, searched and paged on the server, with adding and removing. */
+function GroupMembersDialog({ group, onClose, onChanged }: { group: Group; onClose: () => void; onChanged: (userId: string) => void }) {
+  const [query, setQuery] = useState('');
+  const q = useDebounced(query.trim(), 250);
+  const [version, setVersion] = useState(0);
+  const [error, setError] = useState<string | null>(null);
+  const list = usePagedList(JSON.stringify({ q, version }), (offset, signal) => api.groupMembers(group.id, { q, limit: 50, offset }, signal));
+  const change = async (fn: () => Promise<unknown>, userId: string) => {
+    setError(null);
+    try {
+      await fn();
+      setVersion((v) => v + 1);
+      onChanged(userId);
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  };
+  return (
+    <Modal title={`Members of “${group.name}”`} onClose={onClose} footer={<button className="btn" onClick={onClose}>Done</button>}>
+      <div className="org-form">
+        <PersonPicker
+          key={version}
+          label="Add a member"
+          value={null}
+          noneLabel="Search"
+          onChange={(p) => p && change(() => api.addGroupMember(group.id, p.id), p.id)}
+        />
+        <input
+          type="search"
+          className="org-filter"
+          placeholder="Search members"
+          aria-label="Search members"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+        />
+        {error && <p className="form-error">{error}</p>}
+        {!list.items ? (
+          <p className="muted">Loading…</p>
+        ) : list.items.length === 0 ? (
+          <p className="muted">{q ? 'Nobody matches.' : 'No members yet.'}</p>
+        ) : (
+          <ul className="org-pick-list">
+            {list.items.map((m) => (
+              <li key={m.id} className="group-member-row">
+                <span className="org-pick-who">
+                  <span>{m.name}</span>
+                  <span className="muted org-email">{m.email}</span>
+                </span>
+                <button className="btn btn-small" onClick={() => change(() => api.removeGroupMember(group.id, m.id), m.id)}>
+                  Remove
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        {list.items && list.total > list.items.length && (
+          <button className="btn btn-small" disabled={list.loading} onClick={list.loadMore}>
+            Show more ({(list.total - list.items.length).toLocaleString()} more)
+          </button>
+        )}
+      </div>
+    </Modal>
   );
 }

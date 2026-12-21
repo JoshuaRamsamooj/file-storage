@@ -3,11 +3,13 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import type { Services } from './container.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
 import { requireAuth, requireSameOrigin } from './middleware/auth.js';
+import { compressJson } from './middleware/compression.js';
 import { cors, requestContext, securityHeaders } from './middleware/requestContext.js';
 import { authRoutes } from './routes/auth.js';
 import { fileRoutes } from './routes/files.js';
 import { nodeRoutes } from './routes/nodes.js';
 import { orgRoutes } from './routes/org.js';
+import { orgStructureRoutes } from './routes/orgStructure.js';
 import { publicRoutes } from './routes/public.js';
 import { shareRoutes } from './routes/shares.js';
 import { uploadRoutes } from './routes/uploads.js';
@@ -24,6 +26,7 @@ export function createApp(services: Services): express.Express {
   api.use(cors(services.config.corsOrigins));
   // Only JSON bodies are parsed; upload chunks are streamed raw to disk.
   api.use(express.json({ limit: '1mb', type: 'application/json' }));
+  api.use(compressJson());
   api.get('/health', (_req, res) => {
     services.db.prepare('SELECT 1').get();
     res.json({ status: 'ok' });
@@ -34,6 +37,7 @@ export function createApp(services: Services): express.Express {
   // Everything below requires a signed-in user.
   api.use(requireAuth(services.auth));
   api.use(orgRoutes(services.orgs, services.spaces));
+  api.use(orgStructureRoutes(services.structure));
   api.use(nodeRoutes(services.nodes));
   api.use(fileRoutes(services.nodes));
   api.use(shareRoutes(services.shares));
