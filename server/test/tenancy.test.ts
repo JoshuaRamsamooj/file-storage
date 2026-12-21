@@ -197,7 +197,8 @@ describe('groups', () => {
     await bob.get(`/api/files/${doc.id}/content`).expect(200);
 
     const { body } = await ctx.api.delete(`/api/org/groups/${group.id}/members/${bobId}`).expect(200);
-    expect(body.memberIds).toEqual([aliceId]);
+    expect(body.memberCount).toBe(1);
+    expect(body.preview.map((m: { id: string }) => m.id)).toEqual([aliceId]);
     await bob.get(`/api/files/${doc.id}/content`).expect(404);
   });
 

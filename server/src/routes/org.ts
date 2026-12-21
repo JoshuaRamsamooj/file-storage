@@ -7,6 +7,7 @@ import {
   groupMemberParams,
   id,
   memberRoleBody,
+  membersQuery,
   renameGroupBody,
   updateOrgBody,
 } from './schemas.js';
@@ -35,8 +36,9 @@ export function orgRoutes(orgs: OrgService, spaces: SpaceService): Router {
 
   // ---------------------------------------------------------------- members
 
+  /** Members by name, paged and searchable: {items, total}. */
   r.get('/org/members', (req, res) => {
-    res.json({ items: orgs.listMembers(req.principal) });
+    res.json(orgs.listMembers(req.principal, membersQuery.parse(req.query)));
   });
 
   r.patch('/org/members/:id', (req, res) => {
@@ -84,6 +86,11 @@ export function orgRoutes(orgs: OrgService, spaces: SpaceService): Router {
   r.delete('/org/groups/:id', (req, res) => {
     orgs.deleteGroup(req.principal, id.parse(req.params.id));
     res.status(204).end();
+  });
+
+  /** A group's members by name, paged and searchable: {items, total}. */
+  r.get('/org/groups/:id/members', (req, res) => {
+    res.json(orgs.listGroupMembers(req.principal, id.parse(req.params.id), membersQuery.parse(req.query)));
   });
 
   r.put('/org/groups/:id/members/:userId', (req, res) => {

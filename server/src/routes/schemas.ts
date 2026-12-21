@@ -137,3 +137,65 @@ export const linkBody = z
 export const linkToken = z.string().regex(/^[\w-]{16,128}$/, 'Invalid link');
 /** Same search, filters, sorting and paging as /nodes; the folder defaults to the linked folder. */
 export const publicListQuery = listQuery.omit({ spaceId: true, parentId: true }).extend({ parentId: id.optional() });
+
+// ------------------------------------------------------------ organization structure
+
+/** Omitted = leave unchanged; null = clear. (Exact lengths are checked by the service.) */
+const optionalRef = id.nullable().optional();
+const unitName = z.string().max(1024);
+const unitDescription = z.string().max(4096);
+const hasAny = (b: Record<string, unknown>) => Object.values(b).some((v) => v !== undefined);
+
+export const createUnitBody = z.object({
+  name: unitName,
+  description: unitDescription.optional(),
+  parentId: optionalRef,
+  leadId: optionalRef,
+});
+export const updateUnitBody = z
+  .object({ name: unitName.optional(), description: unitDescription.optional(), parentId: optionalRef, leadId: optionalRef })
+  .refine(hasAny, 'Nothing to update');
+export const positionBody = z
+  .object({ title: z.string().max(1024).nullable().optional(), unitId: optionalRef, managerId: optionalRef })
+  .refine(hasAny, 'Nothing to update');
+export const assignBody = z
+  .object({ userIds: z.array(id).min(1).max(1000), unitId: optionalRef, managerId: optionalRef })
+  .refine((b) => b.unitId !== undefined || b.managerId !== undefined, 'Nothing to assign');
+
+/** Comma-separated ids in a query string (bounded, so URLs stay short). */
+const idList = (max: number) =>
+  z
+    .string()
+    .optional()
+    .transform((v, ctx) => {
+      if (!v) return undefined;
+      const ids = v.split(',').filter(Boolean);
+      if (ids.length > max || ids.some((x) => !id.safeParse(x).success)) {
+        ctx.addIssue({ code: 'custom', message: `Expected up to ${max} comma-separated ids` });
+        return z.NEVER;
+      }
+      return ids;
+    });
+
+const search = z.string().trim().max(255).optional().transform((v) => v || undefined);
+const pageLimit = (max: number, fallback: number) => z.coerce.number().int().min(1).max(max).default(fallback);
+
+export const peopleQuery = z.object({
+  q: search,
+  unitId: id.optional(),
+  includeSubunits: bool,
+  unassigned: bool,
+  managerId: id.optional(),
+  forManagerOf: idList(50),
+  limit: pageLimit(200, 50),
+  offset: nonNegInt.max(10_000_000).default(0),
+});
+
+export const chartQuery = z.object({
+  rootId: id.optional(),
+  reveal: id.optional(),
+  depth: z.coerce.number().int().min(0).max(12).default(2),
+  limit: pageLimit(5000, 1000),
+});
+
+export const membersQuery = z.object({ q: search, limit: pageLimit(500, 100), offset: nonNegInt.max(10_000_000).default(0) });

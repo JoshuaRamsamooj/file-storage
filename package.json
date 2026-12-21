@@ -15,7 +15,9 @@
     "build": "npm run build -w server && npm run build -w web",
     "start": "npm run start -w server",
     "test": "npm test -w server && npm test -w web",
-    "typecheck": "npm run typecheck -w server && npm run typecheck -w web"
+    "typecheck": "npm run typecheck -w server && npm run typecheck -w web",
+    "seed:demo": "npm run seed:demo -w server",
+    "seed:large": "npm run seed:large -w server --"
   },
   "devDependencies": {
     "concurrently": "^9.2.1"

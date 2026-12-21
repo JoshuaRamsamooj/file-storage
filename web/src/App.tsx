@@ -17,7 +17,10 @@ import { useToast } from './components/Toasts';
 import { UploadPanel } from './components/UploadPanel';
 import { dragState } from './hooks/useDropTarget';
 import { placeHash, useRoute } from './hooks/useHashLocation';
+import { AdminTabs } from './components/admin/AdminTabs';
 import { OrgAdmin } from './components/admin/OrgAdmin';
+import { OrgChart } from './components/admin/OrgChart';
+import { OrgStructure } from './components/admin/OrgStructure';
 import { filesFromInput, type PickedItems } from './lib/dnd';
 import { UserMenu } from './components/auth/UserMenu';
 import { useCurrentUser } from './components/auth/AuthProvider';
@@ -318,7 +321,16 @@ export function App() {
         {adminView ? (
           <main className="main">
             {user.role === 'admin' ? (
-              <OrgAdmin onSpacesChanged={reloadSpaces} />
+              <>
+                <AdminTabs tab={route.tab} onChange={(tab) => go(tab === 'members' ? '#/admin' : `#/admin/${tab}`)} />
+                {route.tab === 'structure' ? (
+                  <OrgStructure />
+                ) : route.tab === 'chart' ? (
+                  <OrgChart />
+                ) : (
+                  <OrgAdmin onSpacesChanged={reloadSpaces} />
+                )}
+              </>
             ) : (
               <div className="empty"><p>Only organization admins can manage the organization.</p></div>
             )}
